@@ -1,0 +1,165 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+Item {
+    id: root
+    implicitHeight: 36
+
+    property var videoItem
+    property double timelineZoom: 1.0
+    signal zoomChangedBySlider(double z)
+    signal exportClicked()
+
+    // Left: Cut In / Cut Out / Add Segment
+    Row {
+        anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: 6
+
+        DarkButton {
+            text: "设起点 I"
+            variant: "primary"
+            implicitHeight: 32
+            hPad: 11
+            ToolTip.visible: hovered; ToolTip.text: "将当前位置设为选中分段起点 (I)"
+            onClicked: app.setCurrentSegmentIn()
+        }
+        DarkButton {
+            text: "设终点 O"
+            variant: "success"
+            implicitHeight: 32
+            hPad: 11
+            ToolTip.visible: hovered; ToolTip.text: "将当前位置设为选中分段终点 (O)"
+            onClicked: app.setCurrentSegmentOut()
+        }
+        DarkButton {
+            text: "+ 分段 N"
+            implicitHeight: 32
+            hPad: 11
+            ToolTip.visible: hovered; ToolTip.text: "在当前位置新增分段 (N)"
+            onClicked: app.addSegmentAtPlayhead()
+        }
+    }
+
+    // True Geometric Center: Compact Segmented Transport Capsule
+    Rectangle {
+        anchors.centerIn: parent
+        radius: 7
+        color: "#161B26"
+        border.color: "#283044"
+        border.width: 1
+        implicitHeight: 34
+        implicitWidth: transportRow.implicitWidth + 6
+
+        Row {
+            id: transportRow
+            anchors.centerIn: parent
+            spacing: 0
+
+            component SegBtn: Button {
+                property string tipText: ""
+                implicitHeight: 30
+                implicitWidth: 38
+                hoverEnabled: true
+                ToolTip.visible: hovered && tipText !== ""
+                ToolTip.text: tipText
+                background: Rectangle {
+                    radius: 5
+                    color: parent.down ? "#1F293D" : (parent.hovered ? "#252D40" : "transparent")
+                }
+                contentItem: Text {
+                    text: parent.text
+                    color: parent.hovered ? "#FFFFFF" : "#D4DCEB"
+                    font.family: "Segoe UI"
+                    font.pixelSize: 14
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+            }
+
+            SegBtn {
+                text: "«"
+                tipText: "上一关键帧 ([)"
+                onClicked: app.jumpKeyframe(-1)
+            }
+            Rectangle { width: 1; height: 16; anchors.verticalCenter: parent.verticalCenter; color: "#262D40" }
+            SegBtn {
+                text: "‹"
+                tipText: "上一帧 (←)，Shift+← 后退 5s"
+                onClicked: if (videoItem) videoItem.frameBackStep()
+            }
+            Rectangle { width: 1; height: 16; anchors.verticalCenter: parent.verticalCenter; color: "#262D40" }
+            SegBtn {
+                implicitWidth: 48
+                text: videoItem && !videoItem.paused ? "❚❚" : "▶"
+                tipText: "播放 / 暂停 (Space)"
+                onClicked: if (videoItem) videoItem.togglePause()
+            }
+            Rectangle { width: 1; height: 16; anchors.verticalCenter: parent.verticalCenter; color: "#262D40" }
+            SegBtn {
+                text: "›"
+                tipText: "下一帧 (→)，Shift+→ 前进 5s"
+                onClicked: if (videoItem) videoItem.frameStep()
+            }
+            Rectangle { width: 1; height: 16; anchors.verticalCenter: parent.verticalCenter; color: "#262D40" }
+            SegBtn {
+                text: "»"
+                tipText: "下一关键帧 (])"
+                onClicked: app.jumpKeyframe(1)
+            }
+        }
+    }
+
+    // Right: Zoom + Timecode Pill + Emerald Export CTA
+    Row {
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: 8
+
+        Text {
+            anchors.verticalCenter: parent.verticalCenter
+            text: timelineZoom.toFixed(1) + "x"
+            color: "#6B768B"
+            font.family: "Consolas"
+            font.pixelSize: 11
+            width: 30
+            horizontalAlignment: Text.AlignRight
+        }
+        DarkSlider {
+            anchors.verticalCenter: parent.verticalCenter
+            from: 1.0; to: 20.0; value: timelineZoom
+            width: 82
+            onMoved: root.zoomChangedBySlider(value)
+        }
+
+        Rectangle {
+            anchors.verticalCenter: parent.verticalCenter
+            radius: 6
+            color: "#0C0F16"
+            border.color: "#222938"
+            height: 32
+            width: tcText.implicitWidth + 18
+            Text {
+                id: tcText
+                anchors.centerIn: parent
+                text: app.formatTime(videoItem ? videoItem.currentTime : 0) + " / " + app.formatTime(app.duration)
+                color: "#93C5FD"
+                font.family: "Consolas"
+                font.pixelSize: 12
+                font.bold: true
+            }
+        }
+
+        DarkButton {
+            anchors.verticalCenter: parent.verticalCenter
+            text: "导出"
+            variant: "success"
+            implicitHeight: 34
+            hPad: 20
+            fontSize: 13
+            enabled: app.currentVideoPath !== "" && !app.busy
+            onClicked: root.exportClicked()
+        }
+    }
+}
