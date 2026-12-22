@@ -4,14 +4,42 @@
 #include <QDirIterator>
 #include <QFileInfo>
 #include <QMetaObject>
+#include <QSettings>
 #include <QUrl>
 #include <algorithm>
 
 AppController::AppController(QObject* parent) : QObject(parent) {
-    // Probe hardware encoders asynchronously at startup
-    std::thread([this]() {
-        auto probe = engine_.probeEncoders();
+    // Load persisted user preferences
+    QSettings settings;
+    selectedEncoder_ = settings.value("encoder", "auto").toString();
+    quality_ = std::clamp(settings.value("quality", 19).toInt(), 10, 35);
+    engine_.setFfmpegPath(settings.value("ffmpegPath", "ffmpeg").toString());
+    engine_.setFfprobePath(settings.value("ffprobePath", "ffprobe").toString());
+
+    logFlushTimer_.setInterval(100);
+    connect(&logFlushTimer_, &QTimer::timeout, this, &AppController::flushLogs);
+    logFlushTimer_.start();
+
+    startEncoderProbeAsync();
+}
+
+AppController::~AppController() {
+    shuttingDown_.store(true);
+    cancelFlag_.store(true);
+    probeCancel_.store(true);
+    logFlushTimer_.stop();
+    if (encoderProbeThread_.joinable()) encoderProbeThread_.join();
+    if (workerThread_.joinable()) workerThread_.join();
+    if (probeThread_.joinable()) probeThread_.join();
+}
+
+void AppController::startEncoderProbeAsync() {
+    if (encoderProbeThread_.joinable()) encoderProbeThread_.join();
+    encoderProbeThread_ = std::thread([this]() {
+        auto probe = engine_.probeEncoders(&shuttingDown_);
+        if (shuttingDown_.load()) return;
         QMetaObject::invokeMethod(this, [this, probe]() {
+            if (shuttingDown_.load()) return;
             encoderProbe_ = probe;
             if (probe.nvencAvailable) {
                 encoderStatusText_ = "NVENC 就绪";
@@ -26,14 +54,15 @@ AppController::AppController(QObject* parent) : QObject(parent) {
             }
             emit encoderProbed();
         }, Qt::QueuedConnection);
-    }).detach();
+    });
 }
 
-AppController::~AppController() {
-    cancelFlag_.store(true);
-    kfCancel_.store(true);
-    if (workerThread_.joinable()) workerThread_.join();
-    if (kfThread_.joinable()) kfThread_.join();
+void AppController::saveSettings() {
+    QSettings settings;
+    settings.setValue("encoder", selectedEncoder_);
+    settings.setValue("quality", quality_);
+    settings.setValue("ffmpegPath", engine_.ffmpegPath());
+    settings.setValue("ffprobePath", engine_.ffprobePath());
 }
 
 void AppController::attachVideoItem(MpvVideoItem* item) {
@@ -78,6 +107,7 @@ QVariantList AppController::subtitleStreams() const {
 void AppController::setSelectedEncoder(const QString& e) {
     if (selectedEncoder_ != e) {
         selectedEncoder_ = e;
+        saveSettings();
         emit settingsChanged();
     }
 }
@@ -86,21 +116,23 @@ void AppController::setQuality(int q) {
     q = std::clamp(q, 10, 35);
     if (quality_ != q) {
         quality_ = q;
+        saveSettings();
         emit settingsChanged();
     }
 }
 
 void AppController::setFfmpegPath(const QString& p) {
-    engine_.ffmpegPath = p.trimmed().isEmpty() ? "ffmpeg" : p.trimmed();
+    engine_.setFfmpegPath(p);
+    saveSettings();
     emit settingsChanged();
 }
 
 void AppController::setFfprobePath(const QString& p) {
-    engine_.ffprobePath = p.trimmed().isEmpty() ? "ffprobe" : p.trimmed();
+    engine_.setFfprobePath(p);
+    saveSettings();
     emit settingsChanged();
 }
 
-// GPUPixel setters
 void AppController::setGpuEnabled(bool v) { gpuParams_.enabled = v; pushGpuParamsToPlayer(); emit gpuParamsChanged(); }
 void AppController::setGpuSmoothing(double v) { gpuParams_.smoothing = static_cast<float>(v); pushGpuParamsToPlayer(); emit gpuParamsChanged(); }
 void AppController::setGpuWhitening(double v) { gpuParams_.whitening = static_cast<float>(v); pushGpuParamsToPlayer(); emit gpuParamsChanged(); }
@@ -154,6 +186,11 @@ QString AppController::fileBaseName(const QString& path) const {
 }
 
 void AppController::clearLog() {
+    {
+        std::lock_guard<std::mutex> lock(logMutex_);
+        pendingLogs_.clear();
+    }
+    logLines_.clear();
     logText_.clear();
     emit logChanged();
 }
@@ -163,13 +200,27 @@ void AppController::cancelTask() {
 }
 
 void AppController::appendLog(const QString& line) {
-    QMetaObject::invokeMethod(this, [this, line]() {
-        if (logText_.size() > 120000) {
-            logText_ = logText_.right(60000);
-        }
-        logText_ += line + "\n";
-        emit logChanged();
-    }, Qt::QueuedConnection);
+    std::lock_guard<std::mutex> lock(logMutex_);
+    if (pendingLogs_.size() < 2000) {
+        pendingLogs_.push_back(line);
+    }
+}
+
+void AppController::flushLogs() {
+    QStringList batch;
+    {
+        std::lock_guard<std::mutex> lock(logMutex_);
+        if (pendingLogs_.isEmpty()) return;
+        batch.swap(pendingLogs_);
+    }
+
+    constexpr int kMaxLogLines = 400;
+    logLines_.append(batch);
+    if (logLines_.size() > kMaxLogLines) {
+        logLines_ = logLines_.mid(logLines_.size() - kMaxLogLines);
+    }
+    logText_ = logLines_.join('\n') + '\n';
+    emit logChanged();
 }
 
 void AppController::setStatus(const QString& text, const QString& color) {
@@ -183,47 +234,54 @@ void AppController::setStatus(const QString& text, const QString& color) {
 void AppController::openVideo(const QString& localPath) {
     if (localPath.isEmpty() || !QFileInfo::exists(localPath)) return;
     currentVideoPath_ = localPath;
-    emit currentVideoChanged();
-
-    if (videoItem_) videoItem_->loadFile(localPath);
+    mediaSummary_ = "正在读取媒体信息...";
+    currentProbe_ = MediaProbeInfo{};
     segments_.clear();
     keyframes_.clear();
-    emit keyframesReady();
-    appendLog("[加载] " + localPath);
-
-    QString err;
-    currentProbe_ = engine_.probeMedia(localPath, &err);
-    if (!err.isEmpty()) {
-        appendLog("[错误] ffprobe 失败: " + err);
-    }
-
-    if (currentProbe_.durationSeconds > 0) {
-        segments_.addSegment("分段 1", 0.0, currentProbe_.durationSeconds);
-    }
-    mediaSummary_ = QString("%1 %2x%3 %4fps | 音频: %5 | 字幕: %6")
-                        .arg(currentProbe_.videoCodec)
-                        .arg(currentProbe_.width).arg(currentProbe_.height)
-                        .arg(currentProbe_.fps, 0, 'f', 2)
-                        .arg(currentProbe_.hasAudio ? currentProbe_.audioCodec : "无")
-                        .arg(currentProbe_.subtitleStreams.size());
-    appendLog("[媒体信息] " + mediaSummary_);
     emit currentVideoChanged();
     emit mediaProbed();
+    emit keyframesReady();
 
-    // Probe keyframes asynchronously
-    kfCancel_.store(true);
-    if (kfThread_.joinable()) kfThread_.join();
-    kfCancel_.store(false);
-    QString targetPath = localPath;
-    kfThread_ = std::thread([this, targetPath]() {
-        auto kfs = engine_.probeKeyframes(targetPath, kfCancel_);
-        if (kfCancel_.load()) return;
-        QMetaObject::invokeMethod(this, [this, targetPath, kfs]() {
-            if (currentVideoPath_ == targetPath) {
-                keyframes_ = kfs;
-                emit keyframesReady();
-                appendLog(QString("[关键帧] 已在时间轴标注 %1 个关键帧。").arg(kfs.size()));
+    if (videoItem_) videoItem_->loadFile(localPath);
+    appendLog("[加载] " + localPath);
+
+    // Cancel any previous probe and run probeMedia + probeKeyframes asynchronously
+    const uint64_t gen = ++openGeneration_;
+    probeCancel_.store(true);
+    if (probeThread_.joinable()) probeThread_.join();
+    probeCancel_.store(false);
+
+    probeThread_ = std::thread([this, localPath, gen]() {
+        QString err;
+        MediaProbeInfo info = engine_.probeMedia(localPath, &err, &probeCancel_);
+        if (probeCancel_.load() || shuttingDown_.load()) return;
+
+        QMetaObject::invokeMethod(this, [this, info, err, gen]() {
+            if (shuttingDown_.load() || openGeneration_.load() != gen) return;
+            if (!err.isEmpty()) appendLog("[错误] ffprobe 失败: " + err);
+            currentProbe_ = info;
+            if (currentProbe_.durationSeconds > 0 && segments_.rowCount() == 0) {
+                segments_.addSegment("分段 1", 0.0, currentProbe_.durationSeconds);
             }
+            mediaSummary_ = QString("%1 %2x%3 %4fps | 音频: %5 | 字幕: %6")
+                                .arg(currentProbe_.videoCodec)
+                                .arg(currentProbe_.width).arg(currentProbe_.height)
+                                .arg(currentProbe_.fps, 0, 'f', 2)
+                                .arg(currentProbe_.hasAudio ? currentProbe_.audioCodec : "无")
+                                .arg(currentProbe_.subtitleStreams.size());
+            appendLog("[媒体信息] " + mediaSummary_);
+            emit currentVideoChanged();
+            emit mediaProbed();
+        }, Qt::QueuedConnection);
+
+        auto kfs = engine_.probeKeyframes(localPath, probeCancel_);
+        if (probeCancel_.load() || shuttingDown_.load()) return;
+
+        QMetaObject::invokeMethod(this, [this, kfs, gen]() {
+            if (shuttingDown_.load() || openGeneration_.load() != gen) return;
+            keyframes_ = kfs;
+            emit keyframesReady();
+            appendLog(QString("[关键帧] 已在时间轴标注 %1 个关键帧。").arg(kfs.size()));
         }, Qt::QueuedConnection);
     });
 }
@@ -238,7 +296,6 @@ void AppController::handleDroppedUrls(const QList<QUrl>& urls) {
     } else if (urls.size() == 1) {
         openVideo(first);
     } else {
-        // Multiple files dropped: open first video & also add all to merge/batch if desired
         openVideo(first);
         addBatchFiles(urls);
         appendLog(QString("[拖入] 已加载首个视频，并将 %1 个文件加入批量队列。").arg(urls.size()));
@@ -267,7 +324,8 @@ void AppController::jumpKeyframe(int direction) {
 
 void AppController::setCurrentSegmentIn() {
     if (!videoItem_ || segments_.selectedIndex() < 0) return;
-    segments_.setSegmentStart(segments_.selectedIndex(), videoItem_->currentTime());
+    double dur = currentProbe_.durationSeconds > 0 ? currentProbe_.durationSeconds : videoItem_->duration();
+    segments_.setSegmentStart(segments_.selectedIndex(), videoItem_->currentTime(), dur);
 }
 
 void AppController::setCurrentSegmentOut() {
@@ -283,7 +341,7 @@ void AppController::addSegmentAtPlayhead() {
     double cur = videoItem_->currentTime();
     double end = std::min(dur, cur + 15.0);
     if (end - cur < 0.5) cur = std::max(0.0, dur - 5.0);
-    segments_.addSegment(QString("分段 %1").arg(segments_.rowCount() + 1), cur, std::min(dur, std::max(end, cur + 1.0)));
+    segments_.addSegment(QString(), cur, std::min(dur, std::max(end, cur + 1.0)));
 }
 
 void AppController::deleteSelectedSegment() {
@@ -305,6 +363,7 @@ void AppController::runBackgroundTask(const QString& statusMsg, std::function<bo
     workerThread_ = std::thread([this, work = std::move(work)]() {
         QString err;
         bool ok = work(&err);
+        if (shuttingDown_.load()) return;
         QMetaObject::invokeMethod(this, [this, ok, err]() {
             busy_.store(false);
             emit busyChanged();
@@ -320,6 +379,7 @@ void AppController::runBackgroundTask(const QString& statusMsg, std::function<bo
                 appendLog("[错误] " + err);
                 emit taskCompleted(false, err);
             }
+            flushLogs();
         }, Qt::QueuedConnection);
     });
 }
@@ -431,7 +491,6 @@ void AppController::startBurnSubtitle(const QString& subPath, const QString& out
     });
 }
 
-// Batch Tools
 void AppController::addBatchFiles(const QList<QUrl>& urls) {
     for (const auto& u : urls) {
         QString p = urlToLocalPath(u);
@@ -510,7 +569,7 @@ void AppController::startBatchAutoSoftMux(const QString& outputDir, const QStrin
 
 void AppController::startBatchCleanVtt(const QString& rootDir) {
     runBackgroundTask("正在批量清理 .wav.vtt 文件名...", [=](QString*) {
-        engine_.batchCleanWavVttNames(rootDir, [this](const QString& l) { appendLog(l); });
+        engine_.batchCleanWavVttNames(rootDir, [this](const QString& l) { appendLog(l); }, cancelFlag_);
         return true;
     });
 }

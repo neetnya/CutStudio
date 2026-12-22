@@ -26,17 +26,27 @@ void* getProcAddressMpv(void* ctx, const char* name) {
     return reinterpret_cast<void*>(glctx->getProcAddress(QByteArray(name)));
 }
 
+struct RenderCallbackCtx {
+    QPointer<MpvVideoItem> item;
+    std::shared_ptr<MpvSharedHandle> shared;
+};
+
 void onMpvRenderUpdate(void* ctx) {
-    auto* item = static_cast<MpvVideoItem*>(ctx);
+    auto* cb = static_cast<RenderCallbackCtx*>(ctx);
+    if (!cb || !cb->shared || !cb->shared->itemAlive.load()) return;
+    QPointer<MpvVideoItem> item = cb->item;
     if (item) {
-        QMetaObject::invokeMethod(item, "onUpdateRequested", Qt::QueuedConnection);
+        QMetaObject::invokeMethod(item.data(), "onUpdateRequested", Qt::QueuedConnection);
     }
 }
 
 class MpvRenderer : public QQuickFramebufferObject::Renderer {
 public:
     explicit MpvRenderer(MpvVideoItem* item)
-        : item_(item), mpv_(item->mpvHandle()), gpuPixel_(item->gpuPixelEngine()) {}
+        : mpvShared_(item->mpvSharedHandle()), gpuPixel_(item->gpuPixelEngine()) {
+        cbCtx_.item = item;
+        cbCtx_.shared = mpvShared_;
+    }
 
     ~MpvRenderer() override {
         if (renderCtx_) {
@@ -44,18 +54,19 @@ public:
             MpvApi::instance().render_context_free(renderCtx_);
             renderCtx_ = nullptr;
         }
+        // mpvShared_ is released AFTER renderCtx_ is freed, guaranteeing safe destruction order!
     }
 
     QOpenGLFramebufferObject* createFramebufferObject(const QSize& size) override {
-        if (!renderCtx_ && mpv_) {
+        if (!renderCtx_ && mpvShared_ && mpvShared_->handle) {
             mpv_opengl_init_params glInit{getProcAddressMpv, QOpenGLContext::currentContext()};
             mpv_render_param params[] = {
                 {MPV_RENDER_PARAM_API_TYPE, const_cast<char*>(MPV_RENDER_API_TYPE_OPENGL)},
                 {MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &glInit},
                 {MPV_RENDER_PARAM_INVALID, nullptr}
             };
-            if (MpvApi::instance().render_context_create(&renderCtx_, mpv_, params) >= 0) {
-                MpvApi::instance().render_context_set_update_callback(renderCtx_, onMpvRenderUpdate, item_);
+            if (MpvApi::instance().render_context_create(&renderCtx_, mpvShared_->handle, params) >= 0) {
+                MpvApi::instance().render_context_set_update_callback(renderCtx_, onMpvRenderUpdate, &cbCtx_);
             }
         }
         forceRedraw_ = true;
@@ -68,7 +79,7 @@ public:
         bool newSplitEn = v->compareSplitEnabled();
         double newSplitPos = v->compareSplitPos();
 
-        if (std::memcmp(&newParams, &cachedParams_, sizeof(GpuPixelParams)) != 0 ||
+        if (newParams != cachedParams_ ||
             newSplitEn != splitEnabled_ ||
             std::abs(newSplitPos - splitPos_) > 0.001) {
             cachedParams_ = newParams;
@@ -96,7 +107,6 @@ public:
         const uint64_t flags = api.render_context_update(renderCtx_);
         const bool hasNewFrame = (flags & kMpvRenderUpdateFrame) != 0;
 
-        // Skip redundant mpv renders on unrelated QML hover/text repaints!
         if (!hasNewFrame && !forceRedraw_) {
             return;
         }
@@ -117,7 +127,6 @@ public:
             api.render_context_report_swap(renderCtx_);
         }
 
-        // Apply GPUPixel live preview only when user has active beauty/color effect
         if (cachedParams_.hasActiveEffect() && gpuPixel_ && w > 0 && h > 0) {
             const size_t bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
             rawBuf_.resize(bytes);
@@ -158,8 +167,8 @@ public:
     }
 
 private:
-    MpvVideoItem* item_ = nullptr;
-    mpv_handle* mpv_ = nullptr;
+    std::shared_ptr<MpvSharedHandle> mpvShared_;
+    RenderCallbackCtx cbCtx_;
     mpv_render_context* renderCtx_ = nullptr;
     std::shared_ptr<GpuPixelEngine> gpuPixel_;
     GpuPixelParams cachedParams_;
@@ -181,32 +190,36 @@ MpvVideoItem::MpvVideoItem(QQuickItem* parent)
     const QString appDir = QCoreApplication::applicationDirPath();
     bool loaded = api.load(reinterpret_cast<const wchar_t*>(appDir.utf16()));
     if (!loaded) {
-        loaded = api.load(L"D:\\Tools\\FFmpegCutStudio");
+        const QString envDir = qEnvironmentVariable("CUTSTUDIO_MPV_DIR");
+        if (!envDir.isEmpty()) {
+            loaded = api.load(reinterpret_cast<const wchar_t*>(envDir.utf16()));
+        }
     }
 
     if (loaded) {
-        mpv_ = api.create();
-        if (mpv_) {
-            api.set_option_string(mpv_, "config", "no");
-            api.set_option_string(mpv_, "vo", "libmpv");
-            api.set_option_string(mpv_, "hwdec", "auto");
-            api.set_option_string(mpv_, "hwdec-codecs", "all");
-            api.set_option_string(mpv_, "vd-lavc-threads", "0");
-            api.set_option_string(mpv_, "vd-lavc-dr", "yes");
-            api.set_option_string(mpv_, "opengl-pbo", "yes");
-            api.set_option_string(mpv_, "video-sync", "audio");
-            api.set_option_string(mpv_, "keep-open", "yes");
-            api.set_option_string(mpv_, "hr-seek", "yes");
-            api.set_option_string(mpv_, "idle", "yes");
-            api.request_log_messages(mpv_, "warn");
+        mpv_handle* h = api.create();
+        if (h) {
+            api.set_option_string(h, "config", "no");
+            api.set_option_string(h, "vo", "libmpv");
+            api.set_option_string(h, "hwdec", "auto");
+            api.set_option_string(h, "hwdec-codecs", "all");
+            api.set_option_string(h, "vd-lavc-threads", "0");
+            api.set_option_string(h, "vd-lavc-dr", "yes");
+            api.set_option_string(h, "opengl-pbo", "yes");
+            api.set_option_string(h, "video-sync", "audio");
+            api.set_option_string(h, "keep-open", "yes");
+            api.set_option_string(h, "hr-seek", "yes");
+            api.set_option_string(h, "idle", "yes");
+            api.request_log_messages(h, "warn");
 
-            if (api.initialize(mpv_) < 0) {
-                api.terminate_destroy(mpv_);
-                mpv_ = nullptr;
+            if (api.initialize(h) < 0) {
+                api.terminate_destroy(h);
             } else {
-                api.observe_property(mpv_, kPropTimePos, "time-pos", MPV_FORMAT_DOUBLE);
-                api.observe_property(mpv_, kPropDuration, "duration", MPV_FORMAT_DOUBLE);
-                api.observe_property(mpv_, kPropPause, "pause", MPV_FORMAT_FLAG);
+                mpvShared_ = std::make_shared<MpvSharedHandle>();
+                mpvShared_->handle = h;
+                api.observe_property(h, kPropTimePos, "time-pos", MPV_FORMAT_DOUBLE);
+                api.observe_property(h, kPropDuration, "duration", MPV_FORMAT_DOUBLE);
+                api.observe_property(h, kPropPause, "pause", MPV_FORMAT_FLAG);
                 startEventThread();
             }
         }
@@ -215,15 +228,16 @@ MpvVideoItem::MpvVideoItem(QQuickItem* parent)
 
 MpvVideoItem::~MpvVideoItem() {
     shuttingDown_.store(true);
-    if (mpv_) {
-        const char* cmd[] = {"quit", nullptr};
-        MpvApi::instance().command_async(mpv_, 0, cmd);
+    if (mpvShared_) {
+        mpvShared_->itemAlive.store(false);
+        if (mpvShared_->handle) {
+            const char* cmd[] = {"quit", nullptr};
+            MpvApi::instance().command_async(mpvShared_->handle, 0, cmd);
+        }
     }
     if (eventThread_.joinable()) eventThread_.join();
-    if (mpv_) {
-        MpvApi::instance().terminate_destroy(mpv_);
-        mpv_ = nullptr;
-    }
+    // Releasing mpvShared_ here only calls mpv_terminate_destroy once MpvRenderer is also destroyed
+    mpvShared_.reset();
 }
 
 QQuickFramebufferObject::Renderer* MpvVideoItem::createRenderer() const {
@@ -235,14 +249,16 @@ void MpvVideoItem::doUpdate() {
 }
 
 void MpvVideoItem::startEventThread() {
-    eventThread_ = std::thread([this]() {
+    auto shared = mpvShared_;
+    eventThread_ = std::thread([this, shared]() {
         auto& api = MpvApi::instance();
         auto lastUiEmit = std::chrono::steady_clock::now();
 
-        while (!shuttingDown_.load() && mpv_) {
-            mpv_event* ev = api.wait_event(mpv_, 0.2);
+        while (!shuttingDown_.load() && shared && shared->handle) {
+            mpv_event* ev = api.wait_event(shared->handle, 0.2);
             if (!ev || ev->event_id == MPV_EVENT_NONE) continue;
             if (ev->event_id == MPV_EVENT_SHUTDOWN) break;
+            if (shuttingDown_.load() || !shared->itemAlive.load()) break;
 
             if (ev->event_id == MPV_EVENT_PROPERTY_CHANGE && ev->data) {
                 auto* prop = static_cast<mpv_event_property*>(ev->data);
@@ -253,7 +269,6 @@ void MpvVideoItem::startEventThread() {
                         continue;
                     }
                     currentTime_.store(*static_cast<double*>(prop->data));
-                    // Throttle UI timecode/playhead signal to ~30Hz to keep GUI thread feather-light
                     if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastUiEmit).count() >= 33) {
                         lastUiEmit = now;
                         if (!uiNotifyPending_.exchange(true)) {
@@ -290,7 +305,7 @@ void MpvVideoItem::startEventThread() {
 }
 
 void MpvVideoItem::sendCommand(const QStringList& args) {
-    if (!mpv_) return;
+    if (!mpvShared_ || !mpvShared_->handle) return;
     std::vector<QByteArray> utf8;
     utf8.reserve(args.size());
     std::vector<const char*> ptrs;
@@ -300,7 +315,7 @@ void MpvVideoItem::sendCommand(const QStringList& args) {
         ptrs.push_back(utf8.back().constData());
     }
     ptrs.push_back(nullptr);
-    MpvApi::instance().command_async(mpv_, 0, ptrs.data());
+    MpvApi::instance().command_async(mpvShared_->handle, 0, ptrs.data());
 }
 
 void MpvVideoItem::setCompareSplitEnabled(bool v) {
@@ -343,10 +358,10 @@ void MpvVideoItem::addSubtitle(const QString& path) {
 }
 
 void MpvVideoItem::setPaused(bool paused) {
-    if (!mpv_) return;
+    if (!mpvShared_ || !mpvShared_->handle) return;
     int flag = paused ? 1 : 0;
     paused_.store(paused);
-    MpvApi::instance().set_property_async(mpv_, 0, "pause", MPV_FORMAT_FLAG, &flag);
+    MpvApi::instance().set_property_async(mpvShared_->handle, 0, "pause", MPV_FORMAT_FLAG, &flag);
     emit pausedChanged();
 }
 
@@ -387,7 +402,7 @@ void MpvVideoItem::frameBackStep() {
 }
 
 void MpvVideoItem::setVolume(double volume) {
-    if (!mpv_) return;
+    if (!mpvShared_ || !mpvShared_->handle) return;
     double v = std::clamp(volume, 0.0, 100.0);
-    MpvApi::instance().set_property_async(mpv_, 0, "volume", MPV_FORMAT_DOUBLE, &v);
+    MpvApi::instance().set_property_async(mpvShared_->handle, 0, "volume", MPV_FORMAT_DOUBLE, &v);
 }

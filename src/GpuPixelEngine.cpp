@@ -29,12 +29,17 @@ bool GpuPixelEngine::ensureInitialized() {
 
     // Set GPUPixel resource root so BeautyFaceUnitFilter finds res/lookup_*.png
     const QString appDir = QCoreApplication::applicationDirPath();
+    const QString envRes = qEnvironmentVariable("GPUPIXEL_RESOURCE_PATH");
     if (QFileInfo::exists(QDir(appDir).filePath("res/lookup_gray.png"))) {
         GPUPixel::SetResourcePath(appDir.toStdString());
-    } else if (QFileInfo::exists("E:/remake/gpupixel/build-win/out/res/lookup_gray.png")) {
-        GPUPixel::SetResourcePath("E:/remake/gpupixel/build-win/out");
-    } else if (QFileInfo::exists("E:/remake/gpupixel/src/res/lookup_gray.png")) {
-        GPUPixel::SetResourcePath("E:/remake/gpupixel/src");
+    } else if (!envRes.isEmpty() && QFileInfo::exists(QDir(envRes).filePath("res/lookup_gray.png"))) {
+        GPUPixel::SetResourcePath(envRes.toStdString());
+    } else {
+        // Fallback: check relative parent directories for dev builds
+        QDir relDir(appDir);
+        if (relDir.cd("../../gpupixel/build-win/out") && QFileInfo::exists(relDir.filePath("res/lookup_gray.png"))) {
+            GPUPixel::SetResourcePath(relDir.absolutePath().toStdString());
+        }
     }
 
     source_ = SourceRawData::Create();

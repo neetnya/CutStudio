@@ -6,6 +6,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 
 #include "GpuPixelEngine.h"
 #include "SegmentModel.h"
@@ -45,7 +46,7 @@ struct EncoderProbeResult {
     bool nvencAvailable = false;
     QString nvencMessage;
     bool mfAvailable = false;
-    QString recommendedEncoder = "libx264"; // "h264_nvenc", "h264_mf", "libx264"
+    QString recommendedEncoder = "libx264";
 };
 
 enum class MergeStrategy {
@@ -59,22 +60,25 @@ using LogCallback = std::function<void(const QString&)>;
 
 class FFmpegEngine {
 public:
-    QString ffmpegPath = "ffmpeg";
-    QString ffprobePath = "ffprobe";
+    QString ffmpegPath() const;
+    QString ffprobePath() const;
+    void setFfmpegPath(const QString& p);
+    void setFfprobePath(const QString& p);
 
-    EncoderProbeResult probeEncoders();
-    MediaProbeInfo probeMedia(const QString& filePath, QString* errorOut = nullptr);
+    EncoderProbeResult probeEncoders(const std::atomic<bool>* cancel = nullptr);
+    MediaProbeInfo probeMedia(const QString& filePath, QString* errorOut = nullptr,
+                              const std::atomic<bool>* cancel = nullptr);
     QVector<double> probeKeyframes(const QString& filePath, const std::atomic<bool>& cancel);
 
-    // 1. Multi-segment cutting & export (supports lossless, re-encode, and GPUPixel filtered export!)
+    // 1. Multi-segment cutting & export
     bool exportSegments(const QString& inputPath,
                         const QVector<ClipSegment>& segments,
                         const QString& outputPathOrDir,
                         bool mergeIntoSingleFile,
                         bool losslessKeyframeMode,
-                        const QString& encoder, // "auto", "h264_nvenc", "h264_mf", "libx264"
+                        const QString& encoder,
                         int quality,
-                        const QString& bitrateKbps, // empty -> CQ/CRF mode; e.g. "5120k" -> bitrate mode
+                        const QString& bitrateKbps,
                         const GpuPixelParams& gpuParams,
                         std::shared_ptr<GpuPixelEngine> gpuEngine,
                         const QString& burnSubPath,
@@ -136,7 +140,7 @@ public:
                       const std::atomic<bool>& cancel,
                       QString* errorOut);
 
-    // 5. Batch tools (covering all scripts from D:\Tools\ffmpeg Tools)
+    // 5. Batch tools
     bool batchCompress(const QStringList& files,
                        const QString& outputDir,
                        const QString& encoder,
@@ -152,8 +156,8 @@ public:
 
     bool batchConvertAudio(const QStringList& files,
                            const QString& outputDir,
-                           const QString& targetFormat, // "mp3", "aac", "wav", "flac"
-                           const QString& bitrateKbps,  // e.g. "192k"
+                           const QString& targetFormat,
+                           const QString& bitrateKbps,
                            const LogCallback& log,
                            const std::atomic<bool>& cancel,
                            QString* errorOut);
@@ -166,7 +170,7 @@ public:
 
     bool batchExtractSubtitles(const QStringList& files,
                                const QString& outputDir,
-                               const QString& targetExt, // ".ass", ".srt"
+                               const QString& targetExt,
                                const LogCallback& log,
                                const std::atomic<bool>& cancel,
                                QString* errorOut);
@@ -178,10 +182,11 @@ public:
                                    const std::atomic<bool>& cancel,
                                    QString* errorOut);
 
-    int batchCleanWavVttNames(const QString& rootDir, const LogCallback& log);
+    int batchCleanWavVttNames(const QString& rootDir, const LogCallback& log, const std::atomic<bool>& cancel);
 
     static QString audioExtForCodec(const QString& codec);
     static QString subExtForCodec(const QString& codec);
+    static QString normalizeBitrate(const QString& raw);
 
 private:
     QString resolveEncoder(const QString& requested);
@@ -214,6 +219,9 @@ private:
                               const QString& encoder, int quality,
                               const LogCallback& log, const std::atomic<bool>& cancel, QString* errorOut);
 
+    mutable std::mutex stateMutex_;
+    QString ffmpegPath_ = "ffmpeg";
+    QString ffprobePath_ = "ffprobe";
     EncoderProbeResult cachedEncoderProbe_;
     bool encoderProbed_ = false;
 };

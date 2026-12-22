@@ -8,6 +8,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QTextStream>
 #include <algorithm>
@@ -37,41 +38,103 @@ double parseFps(const QString& s) {
     return ok ? v : 0.0;
 }
 
-bool readExact(QProcess& proc, char* dst, qint64 bytes, const std::atomic<bool>& cancel) {
+bool sameFilePath(const QString& a, const QString& b) {
+    QString na = QDir::cleanPath(QFileInfo(a).absoluteFilePath());
+    QString nb = QDir::cleanPath(QFileInfo(b).absoluteFilePath());
+    return na.compare(nb, Qt::CaseInsensitive) == 0;
+}
+
+QString safeBatchOutPath(const QString& srcFile, const QString& outputDir,
+                         const QString& desiredFileName, const QString& conflictSuffix) {
+    QString outPath = QDir(outputDir).filePath(desiredFileName);
+    if (sameFilePath(srcFile, outPath)) {
+        QFileInfo fi(desiredFileName);
+        outPath = QDir(outputDir).filePath(fi.completeBaseName() + conflictSuffix + "." + fi.suffix());
+    }
+    return outPath;
+}
+
+bool readExactAndDrainErr(QProcess& decProc, QProcess& encProc, char* dst, qint64 bytes,
+                          const LogCallback& log, const std::atomic<bool>& cancel) {
     qint64 got = 0;
     while (got < bytes) {
         if (cancel.load()) return false;
-        qint64 n = proc.read(dst + got, bytes - got);
+        // Continuously drain stderr on both processes to prevent pipe buffer deadlock
+        if (decProc.bytesAvailable() >= 0) {
+            QByteArray de = decProc.readAllStandardError();
+            if (!de.isEmpty()) {
+                QString s = QString::fromUtf8(de).trimmed();
+                if (!s.isEmpty()) log("[decode] " + s);
+            }
+        }
+        QByteArray ee = encProc.readAllStandardError();
+        if (!ee.isEmpty()) {
+            QString s = QString::fromUtf8(ee).trimmed();
+            if (!s.isEmpty()) log(s);
+        }
+
+        qint64 n = decProc.read(dst + got, bytes - got);
         if (n > 0) {
             got += n;
             continue;
         }
-        if (proc.state() == QProcess::NotRunning && proc.bytesAvailable() == 0) {
+        if (decProc.state() == QProcess::NotRunning && decProc.bytesAvailable() == 0) {
             return false;
         }
-        proc.waitForReadyRead(100);
+        decProc.waitForReadyRead(50);
     }
     return true;
 }
 
 } // namespace
 
-EncoderProbeResult FFmpegEngine::probeEncoders() {
+QString FFmpegEngine::ffmpegPath() const {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    return ffmpegPath_;
+}
+
+QString FFmpegEngine::ffprobePath() const {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    return ffprobePath_;
+}
+
+void FFmpegEngine::setFfmpegPath(const QString& p) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    ffmpegPath_ = p.trimmed().isEmpty() ? "ffmpeg" : p.trimmed();
+    encoderProbed_ = false;
+}
+
+void FFmpegEngine::setFfprobePath(const QString& p) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    ffprobePath_ = p.trimmed().isEmpty() ? "ffprobe" : p.trimmed();
+}
+
+QString FFmpegEngine::normalizeBitrate(const QString& raw) {
+    QString t = raw.trimmed();
+    if (t.isEmpty()) return {};
+    static const QRegularExpression digitsOnly(QStringLiteral("^\\d+$"));
+    if (digitsOnly.match(t).hasMatch()) {
+        return t + "k";
+    }
+    return t;
+}
+
+EncoderProbeResult FFmpegEngine::probeEncoders(const std::atomic<bool>* cancel) {
     EncoderProbeResult res;
-    std::atomic<bool> dummyCancel{false};
+    std::atomic<bool> localCancel{false};
+    const auto& cancelRef = cancel ? *cancel : localCancel;
+    const QString exe = ffmpegPath();
     QString out, err;
 
-    // 1. Test NVENC
     QStringList nvArgs = {
         "-hide_banner", "-f", "lavfi", "-i", "testsrc=duration=0.2:size=320x240:rate=15",
         "-c:v", "h264_nvenc", "-preset", "p4", "-f", "null", "-"
     };
-    if (runCapture(ffmpegPath, nvArgs, out, err, dummyCancel)) {
+    if (runCapture(exe, nvArgs, out, err, cancelRef)) {
         res.nvencAvailable = true;
         res.nvencMessage = "NVENC (h264_nvenc) 可用";
     } else {
         res.nvencAvailable = false;
-        // Extract the most helpful diagnostic line (e.g. driver version mismatch)
         for (const QString& line : err.split('\n')) {
             if (line.contains("minimum required Nvidia driver", Qt::CaseInsensitive) ||
                 line.contains("does not support the required nvenc", Qt::CaseInsensitive)) {
@@ -83,30 +146,42 @@ EncoderProbeResult FFmpegEngine::probeEncoders() {
         res.nvencMessage = res.nvencMessage.trimmed();
     }
 
-    // 2. Test Windows MediaFoundation GPU encoder
+    if (cancelRef.load()) return res;
+
     out.clear(); err.clear();
     QStringList mfArgs = {
         "-hide_banner", "-f", "lavfi", "-i", "testsrc=duration=0.2:size=320x240:rate=15",
         "-c:v", "h264_mf", "-f", "null", "-"
     };
-    res.mfAvailable = runCapture(ffmpegPath, mfArgs, out, err, dummyCancel);
+    res.mfAvailable = runCapture(exe, mfArgs, out, err, cancelRef);
 
     if (res.nvencAvailable) res.recommendedEncoder = "h264_nvenc";
     else if (res.mfAvailable) res.recommendedEncoder = "h264_mf";
     else res.recommendedEncoder = "libx264";
 
-    cachedEncoderProbe_ = res;
-    encoderProbed_ = true;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        cachedEncoderProbe_ = res;
+        encoderProbed_ = true;
+    }
     return res;
 }
 
 QString FFmpegEngine::resolveEncoder(const QString& requested) {
-    if (!encoderProbed_) probeEncoders();
-    if (requested == "auto" || requested.isEmpty()) return cachedEncoderProbe_.recommendedEncoder;
-    if (requested == "h264_nvenc" && !cachedEncoderProbe_.nvencAvailable) {
-        return cachedEncoderProbe_.mfAvailable ? "h264_mf" : "libx264";
+    EncoderProbeResult probe;
+    bool alreadyProbed = false;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        alreadyProbed = encoderProbed_;
+        probe = cachedEncoderProbe_;
     }
-    if (requested == "h264_mf" && !cachedEncoderProbe_.mfAvailable) {
+    if (!alreadyProbed) probe = probeEncoders();
+
+    if (requested == "auto" || requested.isEmpty()) return probe.recommendedEncoder;
+    if (requested == "h264_nvenc" && !probe.nvencAvailable) {
+        return probe.mfAvailable ? "h264_mf" : "libx264";
+    }
+    if (requested == "h264_mf" && !probe.mfAvailable) {
         return "libx264";
     }
     return requested;
@@ -116,38 +191,40 @@ void FFmpegEngine::appendVideoEncoderArgs(QStringList& args, const QString& enco
                                           int quality, const QString& bitrateKbps) {
     const QString enc = resolveEncoder(encoder);
     const int q = std::clamp(quality, 10, 35);
-    const bool useBitrate = !bitrateKbps.trimmed().isEmpty();
+    const QString br = normalizeBitrate(bitrateKbps);
+    const bool useBitrate = !br.isEmpty();
 
     if (enc == "h264_nvenc") {
         args << "-c:v" << "h264_nvenc" << "-preset" << "p4";
-        if (useBitrate) args << "-b:v" << bitrateKbps.trimmed();
+        if (useBitrate) args << "-b:v" << br;
         else args << "-rc" << "vbr" << "-cq" << QString::number(q) << "-b:v" << "0";
         args << "-pix_fmt" << "yuv420p";
     } else if (enc == "h264_mf") {
         args << "-c:v" << "h264_mf";
         if (useBitrate) {
-            args << "-b:v" << bitrateKbps.trimmed();
+            args << "-b:v" << br;
         } else {
-            // Map CQ 10..35 roughly to quality 95..45 for MediaFoundation
             int mfQ = std::clamp(115 - q * 2, 40, 95);
             args << "-rate_control" << "quality" << "-quality" << QString::number(mfQ);
         }
         args << "-pix_fmt" << "yuv420p";
     } else {
         args << "-c:v" << "libx264" << "-preset" << "veryfast";
-        if (useBitrate) args << "-b:v" << bitrateKbps.trimmed();
+        if (useBitrate) args << "-b:v" << br;
         else args << "-crf" << QString::number(q);
         args << "-pix_fmt" << "yuv420p";
     }
 }
 
-MediaProbeInfo FFmpegEngine::probeMedia(const QString& filePath, QString* errorOut) {
+MediaProbeInfo FFmpegEngine::probeMedia(const QString& filePath, QString* errorOut,
+                                        const std::atomic<bool>* cancel) {
     MediaProbeInfo info;
     info.filePath = filePath;
-    std::atomic<bool> cancel{false};
+    std::atomic<bool> localCancel{false};
+    const auto& cancelRef = cancel ? *cancel : localCancel;
     QString out, err;
     QStringList args = {"-v", "error", "-print_format", "json", "-show_streams", "-show_format", filePath};
-    if (!runCapture(ffprobePath, args, out, err, cancel)) {
+    if (!runCapture(ffprobePath(), args, out, err, cancelRef)) {
         if (errorOut) *errorOut = err.isEmpty() ? "ffprobe 执行失败" : err;
         return info;
     }
@@ -203,7 +280,7 @@ QVector<double> FFmpegEngine::probeKeyframes(const QString& filePath, const std:
         "-show_entries", "packet=pts_time,flags",
         "-of", "csv=p=0", filePath
     };
-    if (!runCapture(ffprobePath, args, out, err, cancel)) return list;
+    if (!runCapture(ffprobePath(), args, out, err, cancel)) return list;
 
     for (const QString& line : out.split('\n', Qt::SkipEmptyParts)) {
         if (line.contains('K')) {
@@ -238,11 +315,11 @@ bool FFmpegEngine::exportSegments(const QString& inputPath,
         return false;
     }
 
-    MediaProbeInfo info = probeMedia(inputPath, errorOut);
+    MediaProbeInfo info = probeMedia(inputPath, errorOut, &cancel);
+    if (cancel.load()) return false;
     const bool applyGpu = gpuParams.hasActiveEffect() && gpuEngine != nullptr;
     const bool hasSub = !burnSubPath.trimmed().isEmpty() && QFileInfo::exists(burnSubPath);
 
-    // If GPUPixel filter is enabled, we must re-encode via the GPUPixel pipe
     if (applyGpu) {
         if (losslessKeyframeMode) {
             log("[提示] 已开启 GPUPixel 实时美颜/调色滤镜，自动切换为重编码渲染管线。");
@@ -287,6 +364,17 @@ bool FFmpegEngine::exportSegments(const QString& inputPath,
     }
 
     // Standard FFmpeg path (no GPUPixel)
+    QTemporaryDir subTmpDir;
+    QString workingDir;
+    QString subFilterAtom;
+    if (hasSub) {
+        QString subExt = QFileInfo(burnSubPath).suffix().toLower();
+        QString safeSub = "input_sub." + (subExt == "ass" || subExt == "ssa" || subExt == "srt" || subExt == "vtt" ? subExt : "srt");
+        QFile::copy(burnSubPath, subTmpDir.filePath(safeSub));
+        workingDir = subTmpDir.path();
+        subFilterAtom = (subExt == "ass" || subExt == "ssa") ? QString("ass=%1").arg(safeSub) : QString("subtitles=%1").arg(safeSub);
+    }
+
     if (mergeIntoSingleFile) {
         if (losslessKeyframeMode && !hasSub) {
             if (segments.size() == 1) {
@@ -321,23 +409,19 @@ bool FFmpegEngine::exportSegments(const QString& inputPath,
             const QString enc = resolveEncoder(encoder);
             log(QString("[模式] 精准重编码合并（共 %1 段，编码器: %2）...").arg(segments.size()).arg(enc));
 
-            QTemporaryDir subTmpDir;
-            QString workingDir;
-            QString subFilter;
-            if (hasSub) {
-                QString subExt = QFileInfo(burnSubPath).suffix().toLower();
-                QString safeSub = "input_sub." + (subExt == "ass" || subExt == "ssa" || subExt == "srt" || subExt == "vtt" ? subExt : "srt");
-                QFile::copy(burnSubPath, subTmpDir.filePath(safeSub));
-                workingDir = subTmpDir.path();
-                subFilter = (subExt == "ass" || subExt == "ssa") ? QString(",ass=%1").arg(safeSub) : QString(",subtitles=%1").arg(safeSub);
-            }
-
             QStringList filterParts;
             QString concatIn;
             for (int i = 0; i < segments.size(); ++i) {
                 const auto& seg = segments[i];
-                filterParts << QString("[0:v]trim=start=%1:end=%2,setpts=PTS-STARTPTS[v%3]")
-                                   .arg(inv(seg.startSeconds), inv(seg.endSeconds)).arg(i);
+                // Place subtitle filter BETWEEN trim and setpts=PTS-STARTPTS so subtitle timestamps
+                // stay aligned with the original video PTS even when startSeconds > 0!
+                if (!subFilterAtom.isEmpty()) {
+                    filterParts << QString("[0:v]trim=start=%1:end=%2,%3,setpts=PTS-STARTPTS[v%4]")
+                                       .arg(inv(seg.startSeconds), inv(seg.endSeconds), subFilterAtom).arg(i);
+                } else {
+                    filterParts << QString("[0:v]trim=start=%1:end=%2,setpts=PTS-STARTPTS[v%3]")
+                                       .arg(inv(seg.startSeconds), inv(seg.endSeconds)).arg(i);
+                }
                 if (info.hasAudio) {
                     filterParts << QString("[0:a]atrim=start=%1:end=%2,asetpts=PTS-STARTPTS[a%3]")
                                        .arg(inv(seg.startSeconds), inv(seg.endSeconds)).arg(i);
@@ -349,21 +433,11 @@ bool FFmpegEngine::exportSegments(const QString& inputPath,
 
             QStringList args = {"-y", "-i", QFileInfo(inputPath).absoluteFilePath()};
             if (info.hasAudio) {
-                filterParts << QString("%1concat=n=%2:v=1:a=1[cv][outa]").arg(concatIn).arg(segments.size());
-                if (!subFilter.isEmpty()) {
-                    filterParts << QString("[cv]%1[outv]").arg(subFilter.mid(1));
-                    args << "-filter_complex" << filterParts.join(';') << "-map" << "[outv]" << "-map" << "[outa]";
-                } else {
-                    args << "-filter_complex" << filterParts.join(';') << "-map" << "[cv]" << "-map" << "[outa]";
-                }
+                filterParts << QString("%1concat=n=%2:v=1:a=1[outv][outa]").arg(concatIn).arg(segments.size());
+                args << "-filter_complex" << filterParts.join(';') << "-map" << "[outv]" << "-map" << "[outa]";
             } else {
-                filterParts << QString("%1concat=n=%2:v=1:a=0[cv]").arg(concatIn).arg(segments.size());
-                if (!subFilter.isEmpty()) {
-                    filterParts << QString("[cv]%1[outv]").arg(subFilter.mid(1));
-                    args << "-filter_complex" << filterParts.join(';') << "-map" << "[outv]";
-                } else {
-                    args << "-filter_complex" << filterParts.join(';') << "-map" << "[cv]";
-                }
+                filterParts << QString("%1concat=n=%2:v=1:a=0[outv]").arg(concatIn).arg(segments.size());
+                args << "-filter_complex" << filterParts.join(';') << "-map" << "[outv]";
             }
 
             appendVideoEncoderArgs(args, enc, quality, bitrateKbps);
@@ -379,16 +453,20 @@ bool FFmpegEngine::exportSegments(const QString& inputPath,
             const auto& seg = segments[i];
             double dur = std::max(0.1, seg.endSeconds - seg.startSeconds);
             QString outPath = QDir(outputPathOrDir).filePath(QString("%1_seg%2%3").arg(stem).arg(i + 1, 2, 10, QChar('0')).arg(ext));
-            QStringList args = {"-y", "-ss", inv(seg.startSeconds), "-i", inputPath, "-t", inv(dur)};
+            QStringList args = {"-y", "-ss", inv(seg.startSeconds), "-i", QFileInfo(inputPath).absoluteFilePath(), "-t", inv(dur)};
             if (losslessKeyframeMode && !hasSub) {
                 args << "-c" << "copy" << "-avoid_negative_ts" << "make_zero";
             } else {
+                if (!subFilterAtom.isEmpty()) {
+                    // Shift PTS to original segment start before burning subtitles, then reset to 0
+                    args << "-vf" << QString("setpts=PTS+%1/TB,%2,setpts=PTS-STARTPTS").arg(inv(seg.startSeconds), subFilterAtom);
+                }
                 appendVideoEncoderArgs(args, encoder, quality, bitrateKbps);
                 if (info.hasAudio) args << "-c:a" << "aac" << "-b:a" << "192k";
                 args << "-movflags" << "+faststart";
             }
-            args << outPath;
-            if (!runFFmpeg(args, {}, log, cancel, errorOut)) return false;
+            args << QFileInfo(outPath).absoluteFilePath();
+            if (!runFFmpeg(args, hasSub ? workingDir : QString(), log, cancel, errorOut)) return false;
             log(QString("[完成] 分段 %1/%2 已保存: %3").arg(i + 1).arg(segments.size()).arg(outPath));
         }
         return true;
@@ -415,7 +493,8 @@ bool FFmpegEngine::exportSegmentWithGpuPixel(const QString& inputPath,
     const double dur = std::max(0.1, endSec - startSec);
     const qint64 frameBytes = static_cast<qint64>(w) * static_cast<qint64>(h) * 4;
 
-    QString enc = resolveEncoder(encoder);
+    const QString exe = ffmpegPath();
+    const QString enc = resolveEncoder(encoder);
     log(QString("[GPUPixel 导出] %1x%2 @ %3fps | 编码器: %4").arg(w).arg(h).arg(fps, 0, 'f', 2).arg(enc));
 
     QProcess decProc;
@@ -434,7 +513,9 @@ bool FFmpegEngine::exportSegmentWithGpuPixel(const QString& inputPath,
         QString safeSub = "input_sub." + (subExt == "ass" || subExt == "ssa" || subExt == "srt" || subExt == "vtt" ? subExt : "srt");
         QFile::copy(burnSubPath, subTmpDir.filePath(safeSub));
         encWorkingDir = subTmpDir.path();
-        vfSub = (subExt == "ass" || subExt == "ssa") ? QString("ass=%1").arg(safeSub) : QString("subtitles=%1").arg(safeSub);
+        QString atom = (subExt == "ass" || subExt == "ssa") ? QString("ass=%1").arg(safeSub) : QString("subtitles=%1").arg(safeSub);
+        // Align rawvideo PTS (which starts at 0) to original startSec for subtitle burn
+        vfSub = QString("setpts=PTS+%1/TB,%2,setpts=PTS-STARTPTS").arg(inv(startSec), atom);
     }
 
     QProcess encProc;
@@ -459,8 +540,8 @@ bool FFmpegEngine::exportSegmentWithGpuPixel(const QString& inputPath,
     if (info.hasAudio) encArgs << "-c:a" << "aac" << "-b:a" << "192k" << "-shortest";
     encArgs << "-movflags" << "+faststart" << QFileInfo(outputPath).absoluteFilePath();
 
-    decProc.start(ffmpegPath, decArgs);
-    encProc.start(ffmpegPath, encArgs);
+    decProc.start(exe, decArgs);
+    encProc.start(exe, encArgs);
     if (!decProc.waitForStarted(5000) || !encProc.waitForStarted(5000)) {
         decProc.kill();
         encProc.kill();
@@ -473,7 +554,7 @@ bool FFmpegEngine::exportSegmentWithGpuPixel(const QString& inputPath,
     qint64 frames = 0;
 
     while (!cancel.load()) {
-        if (!readExact(decProc, reinterpret_cast<char*>(inBuf.data()), frameBytes, cancel)) {
+        if (!readExactAndDrainErr(decProc, encProc, reinterpret_cast<char*>(inBuf.data()), frameBytes, log, cancel)) {
             break;
         }
         if (!gpuEngine->processRgbaFrame(inBuf.data(), w, h, gpuParams, outBuf)) {
@@ -481,6 +562,12 @@ bool FFmpegEngine::exportSegmentWithGpuPixel(const QString& inputPath,
         }
         qint64 written = 0;
         while (written < frameBytes && !cancel.load()) {
+            // Drain encProc stderr while writing to avoid blocking on full stderr pipe
+            QByteArray ee = encProc.readAllStandardError();
+            if (!ee.isEmpty()) {
+                QString s = QString::fromUtf8(ee).trimmed();
+                if (!s.isEmpty()) log(s);
+            }
             qint64 n = encProc.write(reinterpret_cast<const char*>(outBuf.data()) + written, frameBytes - written);
             if (n < 0) break;
             written += n;
@@ -496,12 +583,18 @@ bool FFmpegEngine::exportSegmentWithGpuPixel(const QString& inputPath,
     if (cancel.load()) {
         decProc.kill();
         encProc.kill();
+        decProc.waitForFinished(2000);
+        encProc.waitForFinished(2000);
         if (errorOut) *errorOut = "任务已中止。";
         return false;
     }
 
-    decProc.waitForFinished(-1);
-    encProc.waitForFinished(-1);
+    while (encProc.state() != QProcess::NotRunning) {
+        QByteArray ee = encProc.readAllStandardError();
+        if (!ee.isEmpty()) log(QString::fromUtf8(ee).trimmed());
+        encProc.waitForFinished(100);
+    }
+    decProc.waitForFinished(3000);
 
     QString encErr = QString::fromUtf8(encProc.readAllStandardError()).trimmed();
     if (!encErr.isEmpty()) log(encErr);
@@ -531,7 +624,7 @@ bool FFmpegEngine::mergeVideos(const QStringList& files,
     QVector<MediaProbeInfo> infos;
     for (int i = 0; i < files.size(); ++i) {
         if (cancel.load()) return false;
-        MediaProbeInfo p = probeMedia(files[i], errorOut);
+        MediaProbeInfo p = probeMedia(files[i], errorOut, &cancel);
         infos.push_back(p);
         log(QString("  #%1 %2: %3 %4x%5 %6fps %7 | 音频: %8")
                 .arg(i + 1)
@@ -654,10 +747,13 @@ bool FFmpegEngine::mergeUnifiedReencode(const QVector<MediaProbeInfo>& infos, co
                            "pad=%2:%3:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=%4,format=yuv420p[v%1]")
                        .arg(i).arg(targetW).arg(targetH).arg(inv(targetFps));
         if (anyAudio) {
-            if (infos[i].hasAudio)
+            if (infos[i].hasAudio) {
                 filters << QString("[%1:a]aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo[a%1]").arg(i);
-            else
-                filters << QString("anullsrc=channel_layout=stereo:sample_rate=48000[a%1]").arg(i);
+            } else {
+                // Explicitly bound anullsrc duration to clip duration to prevent infinite encoding!
+                double clipDur = std::max(0.1, infos[i].durationSeconds);
+                filters << QString("anullsrc=channel_layout=stereo:sample_rate=48000:d=%1[a%2]").arg(inv(clipDur)).arg(i);
+            }
             concatIn += QString("[v%1][a%1]").arg(i);
         } else {
             concatIn += QString("[v%1]").arg(i);
@@ -681,7 +777,8 @@ bool FFmpegEngine::mergeUnifiedReencode(const QVector<MediaProbeInfo>& infos, co
 bool FFmpegEngine::demuxAv(const QString& inputPath, const QString& outputDir,
                            bool extractVideo, bool extractAudio,
                            const LogCallback& log, const std::atomic<bool>& cancel, QString* errorOut) {
-    MediaProbeInfo info = probeMedia(inputPath, errorOut);
+    MediaProbeInfo info = probeMedia(inputPath, errorOut, &cancel);
+    if (cancel.load()) return false;
     QDir().mkpath(outputDir);
     QString stem = QFileInfo(inputPath).completeBaseName();
     QString ext = "." + QFileInfo(inputPath).suffix();
@@ -752,7 +849,7 @@ bool FFmpegEngine::burnSubtitle(const QString& videoPath, const QString& subtitl
 }
 
 // =========================================================================
-// Batch Tools (from user's D:\Tools\ffmpeg Tools)
+// Batch Tools (with same-path overwrite protection)
 // =========================================================================
 bool FFmpegEngine::batchCompress(const QStringList& files, const QString& outputDir,
                                  const QString& encoder, const QString& bitrateKbps, int quality,
@@ -763,8 +860,8 @@ bool FFmpegEngine::batchCompress(const QStringList& files, const QString& output
     for (int i = 0; i < files.size(); ++i) {
         if (cancel.load()) return false;
         const QString& f = files[i];
-        QString outPath = QDir(outputDir).filePath(QFileInfo(f).completeBaseName() + ".mp4");
-        log(QString("[批量压缩 %1/%2] %3").arg(i + 1).arg(files.size()).arg(QFileInfo(f).fileName()));
+        QString outPath = safeBatchOutPath(f, outputDir, QFileInfo(f).completeBaseName() + ".mp4", "_compressed");
+        log(QString("[批量压缩 %1/%2] %3 -> %4").arg(i + 1).arg(files.size()).arg(QFileInfo(f).fileName(), QFileInfo(outPath).fileName()));
 
         QStringList args = {"-y"};
         if (useNvdec && enc == "h264_nvenc") args << "-hwaccel" << "nvdec";
@@ -785,13 +882,14 @@ bool FFmpegEngine::batchConvertAudio(const QStringList& files, const QString& ou
     QDir().mkpath(outputDir);
     QString fmt = targetFormat.toLower().trimmed();
     if (fmt.isEmpty()) fmt = "mp3";
-    QString br = bitrateKbps.trimmed().isEmpty() ? "192k" : bitrateKbps.trimmed();
+    QString br = normalizeBitrate(bitrateKbps);
+    if (br.isEmpty()) br = "192k";
 
     for (int i = 0; i < files.size(); ++i) {
         if (cancel.load()) return false;
         const QString& f = files[i];
-        QString outPath = QDir(outputDir).filePath(QFileInfo(f).completeBaseName() + "." + fmt);
-        log(QString("[批量音频转换 %1/%2] %3 -> .%4").arg(i + 1).arg(files.size()).arg(QFileInfo(f).fileName(), fmt));
+        QString outPath = safeBatchOutPath(f, outputDir, QFileInfo(f).completeBaseName() + "." + fmt, "_converted");
+        log(QString("[批量音频转换 %1/%2] %3 -> %4").arg(i + 1).arg(files.size()).arg(QFileInfo(f).fileName(), QFileInfo(outPath).fileName()));
 
         QStringList args = {"-y", "-i", f, "-vn"};
         if (fmt == "mp3") args << "-c:a" << "libmp3lame" << "-b:a" << br;
@@ -811,8 +909,8 @@ bool FFmpegEngine::batchStripAudio(const QStringList& files, const QString& outp
     for (int i = 0; i < files.size(); ++i) {
         if (cancel.load()) return false;
         const QString& f = files[i];
-        QString outPath = QDir(outputDir).filePath(QFileInfo(f).fileName());
-        log(QString("[批量去音频 %1/%2] %3").arg(i + 1).arg(files.size()).arg(QFileInfo(f).fileName()));
+        QString outPath = safeBatchOutPath(f, outputDir, QFileInfo(f).fileName(), "_noaudio");
+        log(QString("[批量去音频 %1/%2] %3 -> %4").arg(i + 1).arg(files.size()).arg(QFileInfo(f).fileName(), QFileInfo(outPath).fileName()));
         if (!runFFmpeg({"-y", "-i", f, "-c:v", "copy", "-an", outPath}, {}, log, cancel, errorOut))
             return false;
     }
@@ -853,7 +951,7 @@ bool FFmpegEngine::batchAutoSoftMuxSubtitles(const QStringList& files, const QSt
             log("[跳过] 未找到同名外挂字幕: " + fi.fileName());
             continue;
         }
-        QString outMkv = QDir(outputDir).filePath(fi.completeBaseName() + ".mkv");
+        QString outMkv = safeBatchOutPath(vid, outputDir, fi.completeBaseName() + ".mkv", "_sub");
         log(QString("[批量封装字幕] %1 + %2 -> %3").arg(fi.fileName(), QFileInfo(matchedSub).fileName(), QFileInfo(outMkv).fileName()));
         if (!softMuxSubtitle(vid, matchedSub, outMkv, language, log, cancel, errorOut)) return false;
         ++count;
@@ -862,18 +960,28 @@ bool FFmpegEngine::batchAutoSoftMuxSubtitles(const QStringList& files, const QSt
     return true;
 }
 
-int FFmpegEngine::batchCleanWavVttNames(const QString& rootDir, const LogCallback& log) {
+int FFmpegEngine::batchCleanWavVttNames(const QString& rootDir, const LogCallback& log, const std::atomic<bool>& cancel) {
     int renamed = 0;
     QDirIterator it(rootDir, QStringList() << "*.wav.vtt", QDir::Files, QDirIterator::Subdirectories);
     while (it.hasNext()) {
+        if (cancel.load()) {
+            log("[中止] VTT 清理已取消。");
+            return renamed;
+        }
         QString oldPath = it.next();
         QFileInfo fi(oldPath);
         QString newName = fi.fileName();
         newName.replace(".wav.vtt", ".vtt", Qt::CaseInsensitive);
         QString newPath = fi.dir().filePath(newName);
+        if (QFileInfo::exists(newPath)) {
+            log(QString("[跳过] 目标文件已存在，未覆盖: %1").arg(newName));
+            continue;
+        }
         if (QFile::rename(oldPath, newPath)) {
             log(QString("[重命名] %1 -> %2").arg(fi.fileName(), newName));
             ++renamed;
+        } else {
+            log(QString("[警告] 重命名失败（可能被占用或无权限）: %1").arg(fi.fileName()));
         }
     }
     log(QString("[完成] VTT 文件名清理完成，共重命名 %1 个文件。").arg(renamed));
@@ -886,18 +994,20 @@ bool FFmpegEngine::runFFmpeg(const QStringList& args, const QString& workingDir,
     if (!workingDir.isEmpty()) proc.setWorkingDirectory(workingDir);
     proc.setProcessChannelMode(QProcess::MergedChannels);
 
+    const QString exe = ffmpegPath();
     QString cmdDisplay = "$ ffmpeg";
     for (const QString& a : args) {
         cmdDisplay += a.contains(' ') ? QString(" \"%1\"").arg(a) : (" " + a);
     }
     log(cmdDisplay);
 
-    proc.start(ffmpegPath, args);
+    proc.start(exe, args);
     if (!proc.waitForStarted(5000)) {
-        if (errorOut) *errorOut = "无法启动 ffmpeg: " + ffmpegPath;
+        if (errorOut) *errorOut = "无法启动 ffmpeg: " + exe;
         return false;
     }
 
+    static const QRegularExpression lineSplit(QStringLiteral("[\\r\\n]+"));
     while (proc.state() != QProcess::NotRunning) {
         if (cancel.load()) {
             proc.kill();
@@ -907,7 +1017,7 @@ bool FFmpegEngine::runFFmpeg(const QStringList& args, const QString& workingDir,
         }
         if (proc.waitForReadyRead(100)) {
             QString chunk = QString::fromUtf8(proc.readAll());
-            for (const QString& line : chunk.split('\n', Qt::SkipEmptyParts)) {
+            for (const QString& line : chunk.split(lineSplit, Qt::SkipEmptyParts)) {
                 QString t = line.trimmed();
                 if (!t.isEmpty()) log(t);
             }
@@ -915,7 +1025,7 @@ bool FFmpegEngine::runFFmpeg(const QStringList& args, const QString& workingDir,
     }
 
     QString tail = QString::fromUtf8(proc.readAll());
-    for (const QString& line : tail.split('\n', Qt::SkipEmptyParts)) {
+    for (const QString& line : tail.split(lineSplit, Qt::SkipEmptyParts)) {
         QString t = line.trimmed();
         if (!t.isEmpty()) log(t);
     }
@@ -935,16 +1045,25 @@ bool FFmpegEngine::runCapture(const QString& exe, const QStringList& args,
         stdErr = "无法启动: " + exe;
         return false;
     }
+
+    QByteArray outBuf;
+    QByteArray errBuf;
+    // Continuously drain stdout and stderr while running to prevent pipe buffer deadlock
     while (proc.state() != QProcess::NotRunning) {
         if (cancel.load()) {
             proc.kill();
             proc.waitForFinished(1000);
             return false;
         }
-        proc.waitForFinished(100);
+        proc.waitForReadyRead(50);
+        outBuf.append(proc.readAllStandardOutput());
+        errBuf.append(proc.readAllStandardError());
     }
-    stdOut = QString::fromUtf8(proc.readAllStandardOutput());
-    stdErr = QString::fromUtf8(proc.readAllStandardError());
+    outBuf.append(proc.readAllStandardOutput());
+    errBuf.append(proc.readAllStandardError());
+
+    stdOut = QString::fromUtf8(outBuf);
+    stdErr = QString::fromUtf8(errBuf);
     return proc.exitCode() == 0;
 }
 

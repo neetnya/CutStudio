@@ -35,6 +35,20 @@ struct GpuPixelParams {
                std::abs(saturation - 1.0f) > 0.001f || std::abs(exposure) > 0.001f ||
                std::abs(temperature - 5000.0f) > 5.0f || std::abs(tint) > 0.5f;
     }
+
+    bool operator==(const GpuPixelParams& o) const {
+        return enabled == o.enabled &&
+               std::abs(smoothing - o.smoothing) < 1e-4f &&
+               std::abs(whitening - o.whitening) < 1e-4f &&
+               std::abs(sharpen - o.sharpen) < 1e-4f &&
+               std::abs(brightness - o.brightness) < 1e-4f &&
+               std::abs(contrast - o.contrast) < 1e-4f &&
+               std::abs(saturation - o.saturation) < 1e-4f &&
+               std::abs(exposure - o.exposure) < 1e-4f &&
+               std::abs(temperature - o.temperature) < 0.5f &&
+               std::abs(tint - o.tint) < 0.1f;
+    }
+    bool operator!=(const GpuPixelParams& o) const { return !(*this == o); }
 };
 
 /// Thread-safe wrapper around GPUPixel's self-contained OpenGL pipeline.

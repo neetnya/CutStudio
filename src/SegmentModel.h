@@ -18,6 +18,8 @@ class SegmentModel : public QAbstractListModel {
     Q_OBJECT
     Q_PROPERTY(int count READ rowCount NOTIFY countChanged)
     Q_PROPERTY(int selectedIndex READ selectedIndex WRITE setSelectedIndex NOTIFY selectedIndexChanged)
+    Q_PROPERTY(double selectedStart READ selectedStart NOTIFY selectedBoundsChanged)
+    Q_PROPERTY(double selectedEnd READ selectedEnd NOTIFY selectedBoundsChanged)
 
 public:
     enum Roles {
@@ -38,6 +40,8 @@ public:
 
     int selectedIndex() const { return selectedIndex_; }
     void setSelectedIndex(int idx);
+    double selectedStart() const;
+    double selectedEnd() const;
 
     const QVector<ClipSegment>& segments() const { return segments_; }
     QVector<ClipSegment> enabledSegments() const;
@@ -45,8 +49,8 @@ public:
     Q_INVOKABLE void clear();
     Q_INVOKABLE int addSegment(const QString& name, double startSec, double endSec);
     Q_INVOKABLE void removeSegment(int index);
-    Q_INVOKABLE void setSegmentStart(int index, double startSec);
-    Q_INVOKABLE void setSegmentEnd(int index, double endSec, double maxDuration);
+    Q_INVOKABLE void setSegmentStart(int index, double startSec, double maxDuration = 0.0);
+    Q_INVOKABLE void setSegmentEnd(int index, double endSec, double maxDuration = 0.0);
     Q_INVOKABLE void setSegmentBounds(int index, double startSec, double endSec);
     Q_INVOKABLE void setSegmentName(int index, const QString& name);
     Q_INVOKABLE void toggleSegmentEnabled(int index);
@@ -57,10 +61,12 @@ public:
 signals:
     void countChanged();
     void selectedIndexChanged();
+    void selectedBoundsChanged();
     void segmentsModified();
 
 private:
     QVector<ClipSegment> segments_;
     int selectedIndex_ = -1;
     int colorCounter_ = 0;
+    int nextSegmentId_ = 1;
 };

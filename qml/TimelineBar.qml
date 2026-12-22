@@ -227,15 +227,11 @@ Item {
         hoverEnabled: true
         cursorShape: {
             if (dragMode === 2 || dragMode === 3) return Qt.SizeHorCursor
-            if (duration > 0 && app.segments.selectedIndex >= 0) {
-                var segs = app.segments.toVariantList()
-                var sel = segs[app.segments.selectedIndex]
-                if (sel) {
-                    var sx1 = timeToX(sel.start)
-                    var sx2 = timeToX(sel.end)
-                    if (Math.abs(mouseX - sx1) <= 8 || Math.abs(mouseX - sx2) <= 8)
-                        return Qt.SizeHorCursor
-                }
+            if (duration > 0 && app.segments.selectedStart >= 0 && app.segments.selectedEnd >= 0) {
+                var sx1 = timeToX(app.segments.selectedStart)
+                var sx2 = timeToX(app.segments.selectedEnd)
+                if (Math.abs(mouseX - sx1) <= 8 || Math.abs(mouseX - sx2) <= 8)
+                    return Qt.SizeHorCursor
             }
             return Qt.PointingHandCursor
         }
@@ -293,7 +289,7 @@ Item {
                 dragPreviewTime = t
                 fireThrottledScrub(t)
             } else if (dragMode === 2) {
-                app.segments.setSegmentStart(app.segments.selectedIndex, t)
+                app.segments.setSegmentStart(app.segments.selectedIndex, t, duration)
                 dragPreviewTime = t
                 fireThrottledScrub(t)
             } else if (dragMode === 3) {

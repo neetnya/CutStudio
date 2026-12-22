@@ -52,7 +52,18 @@ void SegmentModel::setSelectedIndex(int idx) {
     if (selectedIndex_ != idx) {
         selectedIndex_ = idx;
         emit selectedIndexChanged();
+        emit selectedBoundsChanged();
     }
+}
+
+double SegmentModel::selectedStart() const {
+    if (selectedIndex_ < 0 || selectedIndex_ >= segments_.size()) return -1.0;
+    return segments_[selectedIndex_].startSeconds;
+}
+
+double SegmentModel::selectedEnd() const {
+    if (selectedIndex_ < 0 || selectedIndex_ >= segments_.size()) return -1.0;
+    return segments_[selectedIndex_].endSeconds;
 }
 
 QVector<ClipSegment> SegmentModel::enabledSegments() const {
@@ -68,9 +79,11 @@ void SegmentModel::clear() {
     segments_.clear();
     selectedIndex_ = -1;
     colorCounter_ = 0;
+    nextSegmentId_ = 1;
     endResetModel();
     emit countChanged();
     emit selectedIndexChanged();
+    emit selectedBoundsChanged();
     emit segmentsModified();
 }
 
@@ -78,7 +91,8 @@ int SegmentModel::addSegment(const QString& name, double startSec, double endSec
     const int row = segments_.size();
     beginInsertRows(QModelIndex(), row, row);
     ClipSegment seg;
-    seg.name = name.isEmpty() ? QString("分段 %1").arg(row + 1) : name;
+    int id = nextSegmentId_++;
+    seg.name = name.isEmpty() ? QString("分段 %1").arg(id) : name;
     seg.startSeconds = std::max(0.0, startSec);
     seg.endSeconds = std::max(seg.startSeconds + 0.1, endSec);
     seg.enabled = true;
@@ -87,6 +101,7 @@ int SegmentModel::addSegment(const QString& name, double startSec, double endSec
     endInsertRows();
     emit countChanged();
     setSelectedIndex(row);
+    emit selectedBoundsChanged();
     emit segmentsModified();
     return row;
 }
@@ -99,17 +114,24 @@ void SegmentModel::removeSegment(int index) {
     emit countChanged();
     if (segments_.isEmpty()) setSelectedIndex(-1);
     else setSelectedIndex(std::min(index, static_cast<int>(segments_.size()) - 1));
+    emit selectedBoundsChanged();
     emit segmentsModified();
 }
 
-void SegmentModel::setSegmentStart(int index, double startSec) {
+void SegmentModel::setSegmentStart(int index, double startSec, double maxDuration) {
     if (index < 0 || index >= segments_.size()) return;
     auto& seg = segments_[index];
-    seg.startSeconds = std::max(0.0, startSec);
-    if (seg.endSeconds <= seg.startSeconds + 0.1)
-        seg.endSeconds = seg.startSeconds + 0.1;
+    double s = std::max(0.0, startSec);
+    if (maxDuration > 0.1) s = std::min(s, maxDuration - 0.1);
+    seg.startSeconds = s;
+    if (seg.endSeconds <= seg.startSeconds + 0.1) {
+        double nextEnd = seg.startSeconds + 0.1;
+        if (maxDuration > 0.0) nextEnd = std::min(nextEnd, maxDuration);
+        seg.endSeconds = nextEnd;
+    }
     QModelIndex mi = createIndex(index, 0);
     emit dataChanged(mi, mi);
+    if (index == selectedIndex_) emit selectedBoundsChanged();
     emit segmentsModified();
 }
 
@@ -120,6 +142,7 @@ void SegmentModel::setSegmentEnd(int index, double endSec, double maxDuration) {
     seg.endSeconds = std::max(seg.startSeconds + 0.1, clamped);
     QModelIndex mi = createIndex(index, 0);
     emit dataChanged(mi, mi);
+    if (index == selectedIndex_) emit selectedBoundsChanged();
     emit segmentsModified();
 }
 
@@ -130,6 +153,7 @@ void SegmentModel::setSegmentBounds(int index, double startSec, double endSec) {
     seg.endSeconds = std::max(seg.startSeconds + 0.1, endSec);
     QModelIndex mi = createIndex(index, 0);
     emit dataChanged(mi, mi);
+    if (index == selectedIndex_) emit selectedBoundsChanged();
     emit segmentsModified();
 }
 

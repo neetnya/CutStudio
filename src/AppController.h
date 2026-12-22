@@ -3,8 +3,10 @@
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QTimer>
 #include <QVariantList>
 #include <atomic>
+#include <mutex>
 #include <thread>
 
 #include "FFmpegEngine.h"
@@ -23,11 +25,9 @@ class AppController : public QObject {
     Q_PROPERTY(QVariantList keyframes READ keyframes NOTIFY keyframesReady)
     Q_PROPERTY(QVariantList subtitleStreams READ subtitleStreams NOTIFY mediaProbed)
 
-    // Merge & Batch queues
     Q_PROPERTY(QStringList mergeFiles READ mergeFiles NOTIFY mergeFilesChanged)
     Q_PROPERTY(QStringList batchFiles READ batchFiles NOTIFY batchFilesChanged)
 
-    // Encoder probe status
     Q_PROPERTY(bool nvencAvailable READ nvencAvailable NOTIFY encoderProbed)
     Q_PROPERTY(bool mfAvailable READ mfAvailable NOTIFY encoderProbed)
     Q_PROPERTY(QString encoderStatusText READ encoderStatusText NOTIFY encoderProbed)
@@ -36,13 +36,11 @@ class AppController : public QObject {
     Q_PROPERTY(QString ffmpegPath READ ffmpegPath WRITE setFfmpegPath NOTIFY settingsChanged)
     Q_PROPERTY(QString ffprobePath READ ffprobePath WRITE setFfprobePath NOTIFY settingsChanged)
 
-    // Task state & logs
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
     Q_PROPERTY(QString statusColor READ statusColor NOTIFY statusChanged)
     Q_PROPERTY(QString logText READ logText NOTIFY logChanged)
 
-    // GPUPixel live filter parameters
     Q_PROPERTY(bool gpuEnabled READ gpuEnabled WRITE setGpuEnabled NOTIFY gpuParamsChanged)
     Q_PROPERTY(double gpuSmoothing READ gpuSmoothing WRITE setGpuSmoothing NOTIFY gpuParamsChanged)
     Q_PROPERTY(double gpuWhitening READ gpuWhitening WRITE setGpuWhitening NOTIFY gpuParamsChanged)
@@ -78,9 +76,9 @@ public:
     void setSelectedEncoder(const QString& e);
     int quality() const { return quality_; }
     void setQuality(int q);
-    QString ffmpegPath() const { return engine_.ffmpegPath; }
+    QString ffmpegPath() const { return engine_.ffmpegPath(); }
     void setFfmpegPath(const QString& p);
-    QString ffprobePath() const { return engine_.ffprobePath; }
+    QString ffprobePath() const { return engine_.ffprobePath(); }
     void setFfprobePath(const QString& p);
 
     bool busy() const { return busy_.load(); }
@@ -88,7 +86,6 @@ public:
     QString statusColor() const { return statusColor_; }
     QString logText() const { return logText_; }
 
-    // GPUPixel properties
     bool gpuEnabled() const { return gpuParams_.enabled; }
     void setGpuEnabled(bool v);
     double gpuSmoothing() const { return gpuParams_.smoothing; }
@@ -111,7 +108,6 @@ public:
     void setGpuTint(double v);
     Q_INVOKABLE void resetGpuParams();
 
-    // Utilities
     Q_INVOKABLE QString urlToLocalPath(const QUrl& url) const;
     Q_INVOKABLE QString formatTime(double seconds) const { return SegmentModel::formatTime(seconds); }
     Q_INVOKABLE QString defaultOutputPath(const QString& suffix, const QString& ext) const;
@@ -122,7 +118,6 @@ public:
     Q_INVOKABLE void clearLog();
     Q_INVOKABLE void cancelTask();
 
-    // Video & segment operations
     Q_INVOKABLE void openVideo(const QString& localPath);
     Q_INVOKABLE void handleDroppedUrls(const QList<QUrl>& urls);
     Q_INVOKABLE void jumpKeyframe(int direction);
@@ -131,7 +126,6 @@ public:
     Q_INVOKABLE void addSegmentAtPlayhead();
     Q_INVOKABLE void deleteSelectedSegment();
 
-    // Export segments
     Q_INVOKABLE void exportSegments(const QString& outputPathOrDir,
                                     bool mergeIntoSingleFile,
                                     bool losslessMode,
@@ -141,25 +135,21 @@ public:
                                     bool applyGpuPixel,
                                     const QString& burnSubPath);
 
-    // Multi-video merge queue
     Q_INVOKABLE void addMergeFiles(const QList<QUrl>& urls);
     Q_INVOKABLE void moveMergeFile(int from, int to);
     Q_INVOKABLE void removeMergeFile(int index);
     Q_INVOKABLE void clearMergeFiles();
     Q_INVOKABLE void startMerge(const QString& outputPath, int strategyIndex);
 
-    // A/V Demux & Mux
     Q_INVOKABLE void startDemux(const QString& outputDir, bool extractVideo, bool extractAudio);
     Q_INVOKABLE void startMuxAv(const QString& videoPath, const QString& audioPath,
                                 const QString& outputPath, bool shortest, bool toAac);
 
-    // Subtitles
     Q_INVOKABLE void previewSubtitle(const QString& subPath);
     Q_INVOKABLE void startExtractSubtitle(int subRelIndex, const QString& outputPath);
     Q_INVOKABLE void startSoftMuxSubtitle(const QString& subPath, const QString& outputPath, const QString& lang);
     Q_INVOKABLE void startBurnSubtitle(const QString& subPath, const QString& outputPath, bool copyAudio);
 
-    // Batch Tools (from D:\Tools\ffmpeg Tools)
     Q_INVOKABLE void addBatchFiles(const QList<QUrl>& urls);
     Q_INVOKABLE void addBatchFolder(const QUrl& folderUrl, const QStringList& extensions);
     Q_INVOKABLE void removeBatchFile(int index);
@@ -189,9 +179,12 @@ signals:
 
 private:
     void appendLog(const QString& line);
+    void flushLogs();
     void setStatus(const QString& text, const QString& color);
     void pushGpuParamsToPlayer();
     void runBackgroundTask(const QString& statusMsg, std::function<bool(QString*)> work);
+    void startEncoderProbeAsync();
+    void saveSettings();
 
     MpvVideoItem* videoItem_ = nullptr;
     FFmpegEngine engine_;
@@ -212,13 +205,23 @@ private:
 
     GpuPixelParams gpuParams_;
 
+    std::atomic<bool> shuttingDown_{false};
     std::atomic<bool> busy_{false};
     std::atomic<bool> cancelFlag_{false};
-    std::atomic<bool> kfCancel_{false};
+    std::atomic<bool> probeCancel_{false};
+    std::atomic<uint64_t> openGeneration_{0};
+
+    std::thread encoderProbeThread_;
     std::thread workerThread_;
-    std::thread kfThread_;
+    std::thread probeThread_;
 
     QString statusText_ = "就绪";
     QString statusColor_ = "#10B981";
+
+    // Batched ring-buffered log queue (flushed at 100ms to prevent UI stutter)
+    std::mutex logMutex_;
+    QStringList pendingLogs_;
+    QStringList logLines_;
     QString logText_;
+    QTimer logFlushTimer_;
 };

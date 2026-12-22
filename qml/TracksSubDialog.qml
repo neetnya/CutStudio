@@ -13,8 +13,16 @@ Dialog {
     footer: null
 
     property string externalSubPath: ""
+    property bool userPickedMuxVideo: false
+    Connections {
+        target: app
+        function onCurrentVideoChanged() {
+            if (!root.userPickedMuxVideo && app.currentVideoPath !== "")
+                txtMuxVideo.text = app.currentVideoPath
+        }
+    }
     onOpened: {
-        if (txtMuxVideo.text === "" && app.currentVideoPath !== "")
+        if (!userPickedMuxVideo && app.currentVideoPath !== "")
             txtMuxVideo.text = app.currentVideoPath
         if (txtSubFile.text === "" && externalSubPath !== "")
             txtSubFile.text = externalSubPath
@@ -36,7 +44,7 @@ Dialog {
     FileDialog {
         id: pickMuxVid; title: "选择视频文件"
         nameFilters: ["视频文件 (*.mp4 *.mkv *.mov *.avi *.ts)", "所有文件 (*)"]
-        onAccepted: txtMuxVideo.text = app.urlToLocalPath(selectedFile)
+        onAccepted: { root.userPickedMuxVideo = true; txtMuxVideo.text = app.urlToLocalPath(selectedFile) }
     }
     FileDialog {
         id: pickMuxAud; title: "选择音频文件"

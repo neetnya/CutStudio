@@ -13,10 +13,15 @@ Dialog {
     footer: null
 
     property string defaultBurnSubPath: ""
+    readonly property bool mustReencode: chkApplyGpu.checked || (chkBurnSub.checked && txtBurnSub.text.trim() !== "")
+    onMustReencodeChanged: {
+        if (mustReencode) rbPrecise.checked = true
+    }
     onOpened: {
         if (txtBurnSub.text === "" && defaultBurnSubPath !== "")
             txtBurnSub.text = defaultBurnSubPath
         chkApplyGpu.checked = app.gpuEnabled
+        if (mustReencode) rbPrecise.checked = true
     }
 
     Overlay.modal: Rectangle { color: "#99000000" }
@@ -84,8 +89,8 @@ Dialog {
             Text { text: "裁剪与输出方式"; color: "#60A5FA"; font.family: "Microsoft YaHei UI"; font.pixelSize: 12; font.bold: true }
             RowLayout {
                 spacing: 20
-                DarkRadio { id: rbLossless; text: "极速无损 (关键帧)"; checked: !app.gpuEnabled }
-                DarkRadio { id: rbPrecise; text: "精准重编码"; checked: app.gpuEnabled }
+                DarkRadio { id: rbLossless; text: "极速无损 (关键帧)"; enabled: !root.mustReencode; checked: !root.mustReencode }
+                DarkRadio { id: rbPrecise; text: "精准重编码"; checked: root.mustReencode }
             }
             RowLayout {
                 spacing: 20

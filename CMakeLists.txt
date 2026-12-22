@@ -10,7 +10,12 @@ find_package(Qt6 REQUIRED COMPONENTS Core Gui Quick QuickControls2 OpenGL)
 
 qt_standard_project_setup(REQUIRES 6.5)
 
-set(GPUPIXEL_ROOT "E:/remake/gpupixel" CACHE PATH "Path to GPUPixel source root")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../gpupixel/include")
+    set(_DEFAULT_GPUPIXEL_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../gpupixel")
+else()
+    set(_DEFAULT_GPUPIXEL_ROOT "${CMAKE_BINARY_DIR}/_deps/gpupixel")
+endif()
+set(GPUPIXEL_ROOT "${_DEFAULT_GPUPIXEL_ROOT}" CACHE PATH "Path to GPUPixel source root")
 set(GPUPIXEL_BUILD_DIR "${GPUPIXEL_ROOT}/build-win" CACHE PATH "Path to GPUPixel build dir")
 
 qt_add_executable(CutStudio WIN32

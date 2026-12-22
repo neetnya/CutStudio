@@ -40,18 +40,22 @@ ApplicationWindow {
         onAccepted: app.openVideo(app.urlToLocalPath(selectedFile))
     }
 
-    // LosslessCut-style keyboard shortcuts
-    Shortcut { sequence: "Space"; onActivated: mpvVideo.togglePause() }
-    Shortcut { sequence: "Left"; onActivated: mpvVideo.frameBackStep() }
-    Shortcut { sequence: "Right"; onActivated: mpvVideo.frameStep() }
-    Shortcut { sequence: "Shift+Left"; onActivated: mpvVideo.seekRelative(-5.0) }
-    Shortcut { sequence: "Shift+Right"; onActivated: mpvVideo.seekRelative(5.0) }
-    Shortcut { sequence: "["; onActivated: app.jumpKeyframe(-1) }
-    Shortcut { sequence: "]"; onActivated: app.jumpKeyframe(1) }
-    Shortcut { sequence: "I"; onActivated: app.setCurrentSegmentIn() }
-    Shortcut { sequence: "O"; onActivated: app.setCurrentSegmentOut() }
-    Shortcut { sequence: "N"; onActivated: app.addSegmentAtPlayhead() }
-    Shortcut { sequence: "Delete"; onActivated: app.deleteSelectedSegment() }
+    readonly property bool shortcutsActive:
+        !(activeFocusItem && (activeFocusItem instanceof TextInput || activeFocusItem instanceof TextEdit)) &&
+        !exportDialog.opened && !tracksSubDialog.opened && !batchToolsDialog.opened
+
+    // LosslessCut-style keyboard shortcuts (automatically disabled while typing or in modals)
+    Shortcut { enabled: root.shortcutsActive; sequence: "Space"; onActivated: mpvVideo.togglePause() }
+    Shortcut { enabled: root.shortcutsActive; sequence: "Left"; onActivated: mpvVideo.frameBackStep() }
+    Shortcut { enabled: root.shortcutsActive; sequence: "Right"; onActivated: mpvVideo.frameStep() }
+    Shortcut { enabled: root.shortcutsActive; sequence: "Shift+Left"; onActivated: mpvVideo.seekRelative(-5.0) }
+    Shortcut { enabled: root.shortcutsActive; sequence: "Shift+Right"; onActivated: mpvVideo.seekRelative(5.0) }
+    Shortcut { enabled: root.shortcutsActive; sequence: "["; onActivated: app.jumpKeyframe(-1) }
+    Shortcut { enabled: root.shortcutsActive; sequence: "]"; onActivated: app.jumpKeyframe(1) }
+    Shortcut { enabled: root.shortcutsActive; sequence: "I"; onActivated: app.setCurrentSegmentIn() }
+    Shortcut { enabled: root.shortcutsActive; sequence: "O"; onActivated: app.setCurrentSegmentOut() }
+    Shortcut { enabled: root.shortcutsActive; sequence: "N"; onActivated: app.addSegmentAtPlayhead() }
+    Shortcut { enabled: root.shortcutsActive; sequence: "Delete"; onActivated: app.deleteSelectedSegment() }
 
     DropArea {
         anchors.fill: parent

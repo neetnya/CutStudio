@@ -206,12 +206,12 @@ Rectangle {
                     visible: root.showAdvanced
                     Layout.fillWidth: true
                     spacing: 8
-                    ParamSlider { label: "肤色提亮"; accent: "#60A5FA"; from: 0; to: 0.4; val: app.gpuWhitening; displayText: Math.round(val * 250) + "%"; onEdited: (v) => { app.gpuEnabled = true; app.gpuWhitening = v } }
-                    ParamSlider { label: "对比度"; accent: "#10B981"; from: 0.6; to: 1.6; val: app.gpuContrast; onEdited: (v) => { app.gpuEnabled = true; app.gpuContrast = v } }
-                    ParamSlider { label: "饱和度"; accent: "#10B981"; from: 0.0; to: 1.8; val: app.gpuSaturation; onEdited: (v) => { app.gpuEnabled = true; app.gpuSaturation = v } }
-                    ParamSlider { label: "亮度"; accent: "#10B981"; from: -0.35; to: 0.35; val: app.gpuBrightness; onEdited: (v) => { app.gpuEnabled = true; app.gpuBrightness = v } }
-                    ParamSlider { label: "曝光"; accent: "#10B981"; from: -1.5; to: 1.5; val: app.gpuExposure; onEdited: (v) => { app.gpuEnabled = true; app.gpuExposure = v } }
-                    ParamSlider { label: "绿/品红偏色"; accent: "#10B981"; from: -60; to: 60; val: app.gpuTint; displayText: Math.round(val).toString(); onEdited: (v) => { app.gpuEnabled = true; app.gpuTint = v } }
+                    ParamSlider { label: "肤色提亮"; accent: "#60A5FA"; from: 0; to: 0.4; val: app.gpuWhitening; displayText: Math.round(val * 250) + "%"; onEdited: (v) => { app.gpuEnabled = true; app.gpuWhitening = v; root.activePreset = "" } }
+                    ParamSlider { label: "对比度"; accent: "#10B981"; from: 0.6; to: 1.6; val: app.gpuContrast; onEdited: (v) => { app.gpuEnabled = true; app.gpuContrast = v; root.activePreset = "" } }
+                    ParamSlider { label: "饱和度"; accent: "#10B981"; from: 0.0; to: 1.8; val: app.gpuSaturation; onEdited: (v) => { app.gpuEnabled = true; app.gpuSaturation = v; root.activePreset = "" } }
+                    ParamSlider { label: "亮度"; accent: "#10B981"; from: -0.35; to: 0.35; val: app.gpuBrightness; onEdited: (v) => { app.gpuEnabled = true; app.gpuBrightness = v; root.activePreset = "" } }
+                    ParamSlider { label: "曝光"; accent: "#10B981"; from: -1.5; to: 1.5; val: app.gpuExposure; onEdited: (v) => { app.gpuEnabled = true; app.gpuExposure = v; root.activePreset = "" } }
+                    ParamSlider { label: "绿/品红偏色"; accent: "#10B981"; from: -60; to: 60; val: app.gpuTint; displayText: Math.round(val).toString(); onEdited: (v) => { app.gpuEnabled = true; app.gpuTint = v; root.activePreset = "" } }
                 }
             }
         }

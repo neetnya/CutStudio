@@ -128,7 +128,7 @@ Item {
         }
         DarkSlider {
             anchors.verticalCenter: parent.verticalCenter
-            from: 1.0; to: 20.0; value: timelineZoom
+            from: 1.0; to: 30.0; value: timelineZoom
             width: 82
             onMoved: root.zoomChangedBySlider(value)
         }

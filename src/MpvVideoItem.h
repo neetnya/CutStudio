@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QMutex>
+#include <QPointer>
 #include <QQuickFramebufferObject>
 #include <QString>
 #include <atomic>
@@ -9,6 +10,19 @@
 
 #include "GpuPixelEngine.h"
 #include "mpv_api.h"
+
+/// Ref-counted owner of mpv_handle* shared between MpvVideoItem and MpvRenderer.
+/// Guarantees mpv_render_context_free() always runs BEFORE mpv_terminate_destroy().
+struct MpvSharedHandle {
+    mpv_handle* handle = nullptr;
+    std::atomic<bool> itemAlive{true};
+    ~MpvSharedHandle() {
+        if (handle) {
+            MpvApi::instance().terminate_destroy(handle);
+            handle = nullptr;
+        }
+    }
+};
 
 class MpvVideoItem : public QQuickFramebufferObject {
     Q_OBJECT
@@ -25,7 +39,7 @@ public:
 
     Renderer* createRenderer() const override;
 
-    bool mpvAvailable() const { return mpv_ != nullptr; }
+    bool mpvAvailable() const { return mpvShared_ && mpvShared_->handle != nullptr; }
     bool isPaused() const { return paused_.load(); }
     double currentTime() const { return currentTime_.load(); }
     double duration() const { return duration_.load(); }
@@ -38,6 +52,7 @@ public:
     void setGpuPixelParams(const GpuPixelParams& params);
     GpuPixelParams gpuPixelParams() const;
     std::shared_ptr<GpuPixelEngine> gpuPixelEngine() const { return gpuPixel_; }
+    std::shared_ptr<MpvSharedHandle> mpvSharedHandle() const { return mpvShared_; }
 
     Q_INVOKABLE void loadFile(const QString& path);
     Q_INVOKABLE void addSubtitle(const QString& path);
@@ -49,8 +64,6 @@ public:
     Q_INVOKABLE void frameStep();
     Q_INVOKABLE void frameBackStep();
     Q_INVOKABLE void setVolume(double volume);
-
-    mpv_handle* mpvHandle() const { return mpv_; }
 
 signals:
     void mpvAvailableChanged();
@@ -67,11 +80,10 @@ private:
     void sendCommand(const QStringList& args);
     void startEventThread();
 
-    mpv_handle* mpv_ = nullptr;
+    std::shared_ptr<MpvSharedHandle> mpvShared_;
     std::atomic<bool> shuttingDown_{false};
     std::thread eventThread_;
 
-    // Lock-free cached playback state updated asynchronously via mpv_observe_property
     std::atomic<double> currentTime_{0.0};
     std::atomic<double> duration_{0.0};
     std::atomic<bool> paused_{true};

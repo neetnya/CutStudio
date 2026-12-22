@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <windows.h>
 
 // Minimal C ABI definitions for libmpv-2.dll (client.h + render.h + render_gl.h)
@@ -111,10 +112,10 @@ struct MpvApi {
         if (module) return true;
         const wchar_t* names[] = { L"libmpv-2.dll", L"mpv-2.dll" };
         if (hintDir && hintDir[0] != L'\0') {
+            std::wstring dir(hintDir);
             for (const wchar_t* n : names) {
-                wchar_t full[MAX_PATH] = {};
-                wsprintfW(full, L"%s\\%s", hintDir, n);
-                module = LoadLibraryW(full);
+                std::wstring full = dir + L"\\" + n;
+                module = LoadLibraryW(full.c_str());
                 if (module) break;
             }
         }
