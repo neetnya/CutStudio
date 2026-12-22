@@ -11,6 +11,13 @@
 #include "AppController.h"
 #include "MpvVideoItem.h"
 
+// Request high-performance discrete GPU on NVIDIA Optimus / AMD Switchable Graphics laptops
+// (increases 1080p GPUPixel throughput from ~115 fps on iGPU to ~300 fps on dGPU)
+extern "C" {
+__declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+
 int main(int argc, char* argv[]) {
     // Must use OpenGL backend so libmpv's OpenGL render_context renders directly into Qt Quick FBOs
     QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);

@@ -20,10 +20,11 @@ AppController::AppController(QObject* parent) : QObject(parent) {
     connect(&logFlushTimer_, &QTimer::timeout, this, &AppController::flushLogs);
     logFlushTimer_.start();
 
-    engine_.setProgressCallback([this](double pct) {
+    engine_.setProgressCallback([this, lastEmitted = -1.0](double pct) mutable {
         if (shuttingDown_.load()) return;
-        double prev = progress_.exchange(pct);
-        if (std::abs(prev - pct) >= 0.005) {
+        progress_.store(pct);
+        if (lastEmitted < 0.0 || pct < lastEmitted || std::abs(pct - lastEmitted) >= 0.001) {
+            lastEmitted = pct;
             QMetaObject::invokeMethod(this, [this]() { emit progressChanged(); }, Qt::QueuedConnection);
         }
     });
@@ -408,6 +409,10 @@ void AppController::exportSegments(const QString& outputPathOrDir,
     QString input = currentVideoPath_;
     GpuPixelParams gp = gpuParams_;
     gp.enabled = applyGpuPixel;
+    // Pause live preview while exporting with GPUPixel so the GUI never contends on the GPU/mutex
+    if (applyGpuPixel && videoItem_) {
+        videoItem_->setPaused(true);
+    }
     auto gpEngine = videoItem_ ? videoItem_->gpuPixelEngine() : std::make_shared<GpuPixelEngine>();
 
     runBackgroundTask("正在导出裁剪视频...", [=](QString* err) {

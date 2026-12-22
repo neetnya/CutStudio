@@ -13,6 +13,7 @@ Item {
 
     // Left: Cut In / Cut Out / Add Segment
     Row {
+        id: leftRow
         anchors.left: parent.left
         anchors.verticalCenter: parent.verticalCenter
         spacing: 6
@@ -21,7 +22,7 @@ Item {
             text: "设起点 I"
             variant: "primary"
             implicitHeight: 32
-            hPad: 11
+            hPad: 10
             ToolTip.visible: hovered; ToolTip.text: "将当前位置设为选中分段起点 (I)"
             onClicked: app.setCurrentSegmentIn()
         }
@@ -29,22 +30,24 @@ Item {
             text: "设终点 O"
             variant: "success"
             implicitHeight: 32
-            hPad: 11
+            hPad: 10
             ToolTip.visible: hovered; ToolTip.text: "将当前位置设为选中分段终点 (O)"
             onClicked: app.setCurrentSegmentOut()
         }
         DarkButton {
             text: "+ 分段 N"
             implicitHeight: 32
-            hPad: 11
+            hPad: 10
             ToolTip.visible: hovered; ToolTip.text: "在当前位置新增分段 (N)"
             onClicked: app.addSegmentAtPlayhead()
         }
     }
 
-    // True Geometric Center: Compact Segmented Transport Capsule
+    // True Geometric Center when space permits, clamped so it NEVER overlaps Left or Right controls
     Rectangle {
-        anchors.centerIn: parent
+        id: centerCapsule
+        anchors.verticalCenter: parent.verticalCenter
+        x: Math.max(leftRow.width + 8, Math.min((root.width - width) / 2, rightRow.x - width - 8))
         radius: 7
         color: "#161B26"
         border.color: "#283044"
@@ -60,7 +63,7 @@ Item {
             component SegBtn: Button {
                 property string tipText: ""
                 implicitHeight: 30
-                implicitWidth: 38
+                implicitWidth: 36
                 hoverEnabled: true
                 ToolTip.visible: hovered && tipText !== ""
                 ToolTip.text: tipText
@@ -91,7 +94,7 @@ Item {
             }
             Rectangle { width: 1; height: 16; anchors.verticalCenter: parent.verticalCenter; color: "#262D40" }
             SegBtn {
-                implicitWidth: 48
+                implicitWidth: 46
                 text: videoItem && !videoItem.paused ? "❚❚" : "▶"
                 tipText: "播放 / 暂停 (Space)"
                 onClicked: if (videoItem) videoItem.togglePause()
@@ -111,11 +114,35 @@ Item {
         }
     }
 
-    // Right: Zoom + Timecode Pill + Emerald Export CTA
+    // Right: Volume + Zoom + Timecode Pill + Emerald Export CTA
     Row {
+        id: rightRow
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        spacing: 8
+        spacing: 6
+
+        // Preview Volume & Mute Control
+        DarkButton {
+            anchors.verticalCenter: parent.verticalCenter
+            variant: "ghost"
+            implicitHeight: 26
+            hPad: 6
+            fontSize: 11
+            text: (videoItem && (videoItem.muted || videoItem.volume <= 0))
+                  ? "静音"
+                  : ("音量 " + Math.round(videoItem ? videoItem.volume : 100) + "%")
+            ToolTip.visible: hovered; ToolTip.text: "点击静音 / 取消静音 (M)"
+            onClicked: if (videoItem) videoItem.toggleMute()
+        }
+        DarkSlider {
+            anchors.verticalCenter: parent.verticalCenter
+            from: 0; to: 100
+            value: (videoItem && !videoItem.muted) ? videoItem.volume : 0
+            width: 58
+            onMoved: if (videoItem) videoItem.setVolume(value)
+        }
+
+        Rectangle { width: 1; height: 16; anchors.verticalCenter: parent.verticalCenter; color: "#23293A" }
 
         Text {
             anchors.verticalCenter: parent.verticalCenter
@@ -123,13 +150,13 @@ Item {
             color: "#6B768B"
             font.family: "Consolas"
             font.pixelSize: 11
-            width: 30
+            width: 28
             horizontalAlignment: Text.AlignRight
         }
         DarkSlider {
             anchors.verticalCenter: parent.verticalCenter
             from: 1.0; to: 30.0; value: timelineZoom
-            width: 82
+            width: 62
             onMoved: root.zoomChangedBySlider(value)
         }
 
@@ -139,7 +166,7 @@ Item {
             color: "#0C0F16"
             border.color: "#222938"
             height: 32
-            width: tcText.implicitWidth + 18
+            width: tcText.implicitWidth + 16
             Text {
                 id: tcText
                 anchors.centerIn: parent
@@ -156,7 +183,7 @@ Item {
             text: "导出"
             variant: "success"
             implicitHeight: 34
-            hPad: 20
+            hPad: 18
             fontSize: 13
             enabled: app.currentVideoPath !== "" && !app.busy
             onClicked: root.exportClicked()
