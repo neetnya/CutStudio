@@ -5,6 +5,7 @@
 #include <QOpenGLContext>
 #include <QOpenGLFramebufferObject>
 #include <QOpenGLFunctions>
+#include <QOpenGLExtraFunctions>
 #include <QQuickOpenGLUtils>
 #include <QQuickWindow>
 #include <algorithm>
@@ -128,39 +129,61 @@ public:
         }
 
         if (cachedParams_.hasActiveEffect() && gpuPixel_ && w > 0 && h > 0) {
-            const size_t bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
-            rawBuf_.resize(bytes);
-            gl->glBindFramebuffer(GL_FRAMEBUFFER, fbo->handle());
-            gl->glPixelStorei(GL_PACK_ALIGNMENT, 1);
-            gl->glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rawBuf_.data());
-
-            if (gpuPixel_->processRgbaFrame(rawBuf_.data(), w, h, cachedParams_, filteredBuf_) &&
-                filteredBuf_.size() == bytes) {
-                if (splitEnabled_) {
-                    int splitX = std::clamp(static_cast<int>(w * splitPos_), 0, w);
-                    for (int y = 0; y < h; ++y) {
-                        uint8_t* dstRow = filteredBuf_.data() + static_cast<size_t>(y) * w * 4;
-                        const uint8_t* srcRow = rawBuf_.data() + static_cast<size_t>(y) * w * 4;
-                        if (splitX > 0) {
-                            std::memcpy(dstRow, srcRow, static_cast<size_t>(splitX) * 4);
-                        }
-                        for (int dx = -1; dx <= 1; ++dx) {
-                            int lx = splitX + dx;
-                            if (lx >= 0 && lx < w) {
-                                dstRow[lx * 4 + 0] = 59;
-                                dstRow[lx * 4 + 1] = 130;
-                                dstRow[lx * 4 + 2] = 246;
-                                dstRow[lx * 4 + 3] = 255;
-                            }
-                        }
-                    }
-                }
-
-                gl->glBindTexture(GL_TEXTURE_2D, fbo->texture());
-                gl->glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-                gl->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, filteredBuf_.data());
-                gl->glBindTexture(GL_TEXTURE_2D, 0);
+            // Downscale on GPU to max 960px width for fast 60fps live preview (4-6x less readback)
+            const int maxPreviewW = 960;
+            int pw = w;
+            int ph = h;
+            if (pw > maxPreviewW) {
+                ph = std::max(2, (h * maxPreviewW / w) & ~1);
+                pw = maxPreviewW & ~1;
             }
+
+            if (!previewFbo_ || previewFbo_->width() != pw || previewFbo_->height() != ph) {
+                previewFbo_ = std::make_unique<QOpenGLFramebufferObject>(pw, ph);
+            }
+
+            auto* glExtra = QOpenGLContext::currentContext()->extraFunctions();
+            // 1. GPU downscale display FBO -> previewFbo_
+            glExtra->glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo->handle());
+            glExtra->glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previewFbo_->handle());
+            glExtra->glBlitFramebuffer(0, 0, w, h, 0, 0, pw, ph, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+
+            // 2. Readback small preview buffer & run GPUPixel
+            const size_t bytes = static_cast<size_t>(pw) * static_cast<size_t>(ph) * 4;
+            rawBuf_.resize(bytes);
+            gl->glBindFramebuffer(GL_FRAMEBUFFER, previewFbo_->handle());
+            gl->glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            gl->glReadPixels(0, 0, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, rawBuf_.data());
+
+            if (gpuPixel_->processRgbaFrame(rawBuf_.data(), pw, ph, cachedParams_, filteredBuf_) &&
+                filteredBuf_.size() == bytes) {
+                // 3. Upload filtered pixels to previewFbo_ texture
+                gl->glBindTexture(GL_TEXTURE_2D, previewFbo_->texture());
+                gl->glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                gl->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, filteredBuf_.data());
+                gl->glBindTexture(GL_TEXTURE_2D, 0);
+
+                // 4. GPU upscale blit back to display FBO (only right side when split-compare is on!)
+                glExtra->glBindFramebuffer(GL_READ_FRAMEBUFFER, previewFbo_->handle());
+                glExtra->glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo->handle());
+                if (splitEnabled_) {
+                    int dstSplitX = std::clamp(static_cast<int>(w * splitPos_), 0, w);
+                    int srcSplitX = std::clamp(static_cast<int>(pw * splitPos_), 0, pw);
+                    if (dstSplitX < w && srcSplitX < pw) {
+                        glExtra->glBlitFramebuffer(srcSplitX, 0, pw, ph, dstSplitX, 0, w, h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+                    }
+                    // Draw crisp 2px blue divider via GPU scissor clear (zero CPU pixel loop!)
+                    gl->glBindFramebuffer(GL_FRAMEBUFFER, fbo->handle());
+                    gl->glEnable(GL_SCISSOR_TEST);
+                    gl->glScissor(std::max(0, dstSplitX - 1), 0, 2, h);
+                    gl->glClearColor(59.0f / 255.0f, 130.0f / 255.0f, 246.0f / 255.0f, 1.0f);
+                    gl->glClear(GL_COLOR_BUFFER_BIT);
+                    gl->glDisable(GL_SCISSOR_TEST);
+                } else {
+                    glExtra->glBlitFramebuffer(0, 0, pw, ph, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+                }
+            }
+            gl->glBindFramebuffer(GL_FRAMEBUFFER, fbo->handle());
         }
 
         QQuickOpenGLUtils::resetOpenGLState();
@@ -175,6 +198,7 @@ private:
     bool splitEnabled_ = false;
     double splitPos_ = 0.5;
     bool forceRedraw_ = true;
+    std::unique_ptr<QOpenGLFramebufferObject> previewFbo_;
     std::vector<uint8_t> rawBuf_;
     std::vector<uint8_t> filteredBuf_;
 };

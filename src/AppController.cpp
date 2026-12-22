@@ -20,6 +20,14 @@ AppController::AppController(QObject* parent) : QObject(parent) {
     connect(&logFlushTimer_, &QTimer::timeout, this, &AppController::flushLogs);
     logFlushTimer_.start();
 
+    engine_.setProgressCallback([this](double pct) {
+        if (shuttingDown_.load()) return;
+        double prev = progress_.exchange(pct);
+        if (std::abs(prev - pct) >= 0.005) {
+            QMetaObject::invokeMethod(this, [this]() { emit progressChanged(); }, Qt::QueuedConnection);
+        }
+    });
+
     startEncoderProbeAsync();
 }
 
@@ -355,6 +363,8 @@ void AppController::runBackgroundTask(const QString& statusMsg, std::function<bo
         appendLog("[提示] 当前已有任务正在运行，请等待完成或先点击停止。");
         return;
     }
+    progress_.store(-1.0);
+    emit progressChanged();
     emit busyChanged();
     cancelFlag_.store(false);
     setStatus(statusMsg, "#F59E0B");
@@ -366,6 +376,8 @@ void AppController::runBackgroundTask(const QString& statusMsg, std::function<bo
         if (shuttingDown_.load()) return;
         QMetaObject::invokeMethod(this, [this, ok, err]() {
             busy_.store(false);
+            progress_.store(ok ? 1.0 : -1.0);
+            emit progressChanged();
             emit busyChanged();
             if (cancelFlag_.load()) {
                 setStatus("已中止", "#94A3B8");

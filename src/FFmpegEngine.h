@@ -57,9 +57,11 @@ enum class MergeStrategy {
 };
 
 using LogCallback = std::function<void(const QString&)>;
+using ProgressCallback = std::function<void(double)>; // 0.0 .. 1.0, or -1.0 for indeterminate
 
 class FFmpegEngine {
 public:
+    void setProgressCallback(ProgressCallback cb);
     QString ffmpegPath() const;
     QString ffprobePath() const;
     void setFfmpegPath(const QString& p);
@@ -192,7 +194,8 @@ private:
     QString resolveEncoder(const QString& requested);
     void appendVideoEncoderArgs(QStringList& args, const QString& encoder, int quality, const QString& bitrateKbps = {});
     bool runFFmpeg(const QStringList& args, const QString& workingDir,
-                   const LogCallback& log, const std::atomic<bool>& cancel, QString* errorOut);
+                   const LogCallback& log, const std::atomic<bool>& cancel, QString* errorOut,
+                   double expectedDurationSec = 0.0);
     bool runCapture(const QString& exe, const QStringList& args, QString& stdOut, QString& stdErr,
                     const std::atomic<bool>& cancel);
 
@@ -224,4 +227,6 @@ private:
     QString ffprobePath_ = "ffprobe";
     EncoderProbeResult cachedEncoderProbe_;
     bool encoderProbed_ = false;
+    ProgressCallback progressCb_;
+    void reportProgress(double pct);
 };

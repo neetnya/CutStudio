@@ -38,17 +38,33 @@ Rectangle {
             }
             Rectangle {
                 visible: app.busy
-                width: 120; height: 4; radius: 2
+                width: 140; height: 5; radius: 2.5
                 color: "#1E2433"
                 clip: true
+
+                // Determinate real progress bar when FFmpeg reports duration/frames
                 Rectangle {
-                    width: 44; height: 4; radius: 2; color: "#3B82F6"
+                    visible: app.progress >= 0
+                    width: parent.width * Math.max(0, Math.min(1, app.progress))
+                    height: parent.height; radius: 2.5; color: "#3B82F6"
+                    Behavior on width { NumberAnimation { duration: 120 } }
+                }
+
+                // Indeterminate animation when duration is unknown
+                Rectangle {
+                    visible: app.progress < 0
+                    width: 44; height: parent.height; radius: 2.5; color: "#3B82F6"
                     SequentialAnimation on x {
-                        running: app.busy
+                        running: app.busy && app.progress < 0
                         loops: Animation.Infinite
-                        NumberAnimation { from: -44; to: 120; duration: 900; easing.type: Easing.InOutQuad }
+                        NumberAnimation { from: -44; to: 140; duration: 900; easing.type: Easing.InOutQuad }
                     }
                 }
+            }
+            Text {
+                visible: app.busy && app.progress >= 0
+                text: Math.round(app.progress * 100) + "%"
+                color: "#93C5FD"; font.family: "Consolas"; font.pixelSize: 11
             }
 
             Item { Layout.fillWidth: true }

@@ -37,6 +37,7 @@ class AppController : public QObject {
     Q_PROPERTY(QString ffprobePath READ ffprobePath WRITE setFfprobePath NOTIFY settingsChanged)
 
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
+    Q_PROPERTY(double progress READ progress NOTIFY progressChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
     Q_PROPERTY(QString statusColor READ statusColor NOTIFY statusChanged)
     Q_PROPERTY(QString logText READ logText NOTIFY logChanged)
@@ -82,6 +83,7 @@ public:
     void setFfprobePath(const QString& p);
 
     bool busy() const { return busy_.load(); }
+    double progress() const { return progress_.load(); }
     QString statusText() const { return statusText_; }
     QString statusColor() const { return statusColor_; }
     QString logText() const { return logText_; }
@@ -171,6 +173,7 @@ signals:
     void encoderProbed();
     void settingsChanged();
     void busyChanged();
+    void progressChanged();
     void statusChanged();
     void logChanged();
     void gpuParamsChanged();
@@ -207,6 +210,7 @@ private:
 
     std::atomic<bool> shuttingDown_{false};
     std::atomic<bool> busy_{false};
+    std::atomic<double> progress_{-1.0};
     std::atomic<bool> cancelFlag_{false};
     std::atomic<bool> probeCancel_{false};
     std::atomic<uint64_t> openGeneration_{0};
