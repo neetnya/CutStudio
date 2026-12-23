@@ -8,6 +8,7 @@
 #include <QOpenGLExtraFunctions>
 #include <QQuickOpenGLUtils>
 #include <QQuickWindow>
+#include <QSettings>
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -241,6 +242,10 @@ MpvVideoItem::MpvVideoItem(QQuickItem* parent)
             } else {
                 mpvShared_ = std::make_shared<MpvSharedHandle>();
                 mpvShared_->handle = h;
+                QSettings settings;
+                double savedVol = std::clamp(settings.value("previewVolume", 100.0).toDouble(), 0.0, 100.0);
+                volume_.store(savedVol);
+                api.set_property_async(h, 0, "volume", MPV_FORMAT_DOUBLE, &savedVol);
                 api.observe_property(h, kPropTimePos, "time-pos", MPV_FORMAT_DOUBLE);
                 api.observe_property(h, kPropDuration, "duration", MPV_FORMAT_DOUBLE);
                 api.observe_property(h, kPropPause, "pause", MPV_FORMAT_FLAG);
@@ -426,7 +431,30 @@ void MpvVideoItem::frameBackStep() {
 }
 
 void MpvVideoItem::setVolume(double volume) {
-    if (!mpvShared_ || !mpvShared_->handle) return;
     double v = std::clamp(volume, 0.0, 100.0);
-    MpvApi::instance().set_property_async(mpvShared_->handle, 0, "volume", MPV_FORMAT_DOUBLE, &v);
+    if (std::abs(volume_.exchange(v) - v) > 0.1) {
+        QSettings settings;
+        settings.setValue("previewVolume", v);
+        if (v > 0.0 && muted_.load()) {
+            setMuted(false);
+        }
+        if (mpvShared_ && mpvShared_->handle) {
+            MpvApi::instance().set_property_async(mpvShared_->handle, 0, "volume", MPV_FORMAT_DOUBLE, &v);
+        }
+        emit volumeChanged();
+    }
+}
+
+void MpvVideoItem::setMuted(bool muted) {
+    if (muted_.exchange(muted) != muted) {
+        if (mpvShared_ && mpvShared_->handle) {
+            int flag = muted ? 1 : 0;
+            MpvApi::instance().set_property_async(mpvShared_->handle, 0, "mute", MPV_FORMAT_FLAG, &flag);
+        }
+        emit volumeChanged();
+    }
+}
+
+void MpvVideoItem::toggleMute() {
+    setMuted(!muted_.load());
 }

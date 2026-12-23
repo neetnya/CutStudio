@@ -12,8 +12,15 @@
 #include <QTemporaryDir>
 #include <QTextStream>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -54,37 +61,205 @@ QString safeBatchOutPath(const QString& srcFile, const QString& outputDir,
     return outPath;
 }
 
-bool readExactAndDrainErr(QProcess& decProc, QProcess& encProc, char* dst, qint64 bytes,
-                          const LogCallback& log, const std::atomic<bool>& cancel) {
-    qint64 got = 0;
-    while (got < bytes) {
-        if (cancel.load()) return false;
-        // Continuously drain stderr on both processes to prevent pipe buffer deadlock
-        if (decProc.bytesAvailable() >= 0) {
-            QByteArray de = decProc.readAllStandardError();
-            if (!de.isEmpty()) {
-                QString s = QString::fromUtf8(de).trimmed();
-                if (!s.isEmpty()) log("[decode] " + s);
-            }
+#ifdef _WIN32
+std::wstring quoteWinArg(const QString& arg) {
+    std::wstring s = arg.toStdWString();
+    if (!s.empty() && s.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+        return s;
+    }
+    std::wstring out;
+    out.push_back(L'"');
+    for (auto it = s.begin(); ; ++it) {
+        size_t numBackslashes = 0;
+        while (it != s.end() && *it == L'\\') {
+            ++it;
+            ++numBackslashes;
         }
-        QByteArray ee = encProc.readAllStandardError();
-        if (!ee.isEmpty()) {
-            QString s = QString::fromUtf8(ee).trimmed();
-            if (!s.isEmpty()) log(s);
+        if (it == s.end()) {
+            out.append(numBackslashes * 2, L'\\');
+            break;
+        } else if (*it == L'"') {
+            out.append(numBackslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+        } else {
+            out.append(numBackslashes, L'\\');
+            out.push_back(*it);
+        }
+    }
+    out.push_back(L'"');
+    return out;
+}
+
+class WinFastPipeProcess {
+public:
+    ~WinFastPipeProcess() { closeAll(); }
+
+    bool start(const QString& exe, const QStringList& args, const QString& workingDir,
+               bool wantStdin, bool wantStdout, bool wantStderr, DWORD pipeBufBytes = 4 * 1024 * 1024) {
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+
+        HANDLE nulHandle = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE childIn = nulHandle;
+        HANDLE childOut = nulHandle;
+        HANDLE childErr = nulHandle;
+        HANDLE parentInWrite = nullptr;
+        HANDLE parentOutRead = nullptr;
+        HANDLE parentErrRead = nullptr;
+
+        auto cleanupChild = [&]() {
+            if (wantStdin && childIn && childIn != nulHandle) CloseHandle(childIn);
+            if (wantStdout && childOut && childOut != nulHandle) CloseHandle(childOut);
+            if (wantStderr && childErr && childErr != nulHandle) CloseHandle(childErr);
+            if (nulHandle && nulHandle != INVALID_HANDLE_VALUE) CloseHandle(nulHandle);
+        };
+
+        if (wantStdin) {
+            if (!CreatePipe(&childIn, &parentInWrite, &sa, pipeBufBytes)) { cleanupChild(); return false; }
+            SetHandleInformation(parentInWrite, HANDLE_FLAG_INHERIT, 0);
+        }
+        if (wantStdout) {
+            if (!CreatePipe(&parentOutRead, &childOut, &sa, pipeBufBytes)) {
+                if (parentInWrite) CloseHandle(parentInWrite);
+                cleanupChild();
+                return false;
+            }
+            SetHandleInformation(parentOutRead, HANDLE_FLAG_INHERIT, 0);
+        }
+        if (wantStderr) {
+            if (!CreatePipe(&parentErrRead, &childErr, &sa, 65536)) {
+                if (parentInWrite) CloseHandle(parentInWrite);
+                if (parentOutRead) CloseHandle(parentOutRead);
+                cleanupChild();
+                return false;
+            }
+            SetHandleInformation(parentErrRead, HANDLE_FLAG_INHERIT, 0);
         }
 
-        qint64 n = decProc.read(dst + got, bytes - got);
-        if (n > 0) {
-            got += n;
-            continue;
+        std::wstring cmdLine = quoteWinArg(exe);
+        for (const QString& a : args) {
+            cmdLine.push_back(L' ');
+            cmdLine += quoteWinArg(a);
         }
-        if (decProc.state() == QProcess::NotRunning && decProc.bytesAvailable() == 0) {
+        std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+        cmdBuf.push_back(L'\0');
+
+        std::wstring workDirW = workingDir.toStdWString();
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = childIn;
+        si.hStdOutput = childOut;
+        si.hStdError = childErr;
+
+        PROCESS_INFORMATION pi{};
+        BOOL ok = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, TRUE,
+                                 CREATE_NO_WINDOW, nullptr,
+                                 workingDir.isEmpty() ? nullptr : workDirW.c_str(),
+                                 &si, &pi);
+        cleanupChild();
+        if (!ok) {
+            if (parentInWrite) CloseHandle(parentInWrite);
+            if (parentOutRead) CloseHandle(parentOutRead);
+            if (parentErrRead) CloseHandle(parentErrRead);
             return false;
         }
-        decProc.waitForReadyRead(50);
+        CloseHandle(pi.hThread);
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            hProcess_ = pi.hProcess;
+            hStdinWrite_ = parentInWrite;
+            hStdoutRead_ = parentOutRead;
+            hStderrRead_ = parentErrRead;
+        }
+        return true;
     }
-    return true;
-}
+
+    qint64 readStdoutExact(uint8_t* dst, qint64 len) {
+        HANDLE h = hStdoutRead_;
+        if (!h) return 0;
+        qint64 total = 0;
+        while (total < len) {
+            DWORD chunk = static_cast<DWORD>(std::min<qint64>(len - total, 1024 * 1024));
+            DWORD got = 0;
+            if (!ReadFile(h, dst + total, chunk, &got, nullptr) || got == 0) break;
+            total += got;
+        }
+        return total;
+    }
+
+    bool writeStdinAll(const uint8_t* src, qint64 len) {
+        HANDLE h = hStdinWrite_;
+        if (!h) return false;
+        qint64 total = 0;
+        while (total < len) {
+            DWORD chunk = static_cast<DWORD>(std::min<qint64>(len - total, 1024 * 1024));
+            DWORD put = 0;
+            if (!WriteFile(h, src + total, chunk, &put, nullptr) || put == 0) return false;
+            total += put;
+        }
+        return true;
+    }
+
+    QString drainStderrAll() {
+        HANDLE h = hStderrRead_;
+        if (!h) return {};
+        QByteArray out;
+        char buf[4096];
+        DWORD got = 0;
+        while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0) {
+            out.append(buf, static_cast<int>(got));
+        }
+        return QString::fromUtf8(out).trimmed();
+    }
+
+    void closeStdin() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (hStdinWrite_) {
+            CloseHandle(hStdinWrite_);
+            hStdinWrite_ = nullptr;
+        }
+    }
+
+    void kill() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (hProcess_) {
+            TerminateProcess(hProcess_, 1);
+        }
+    }
+
+    int waitExitCode(DWORD timeoutMs = INFINITE) {
+        HANDLE h = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            h = hProcess_;
+        }
+        if (!h) return -1;
+        WaitForSingleObject(h, timeoutMs);
+        DWORD code = 1;
+        GetExitCodeProcess(h, &code);
+        return static_cast<int>(code);
+    }
+
+    void closeAll() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (hStdinWrite_) { CloseHandle(hStdinWrite_); hStdinWrite_ = nullptr; }
+        if (hStdoutRead_) { CloseHandle(hStdoutRead_); hStdoutRead_ = nullptr; }
+        if (hStderrRead_) { CloseHandle(hStderrRead_); hStderrRead_ = nullptr; }
+        if (hProcess_) { CloseHandle(hProcess_); hProcess_ = nullptr; }
+    }
+
+private:
+    std::mutex mtx_;
+    HANDLE hProcess_ = nullptr;
+    HANDLE hStdinWrite_ = nullptr;
+    HANDLE hStdoutRead_ = nullptr;
+    HANDLE hStderrRead_ = nullptr;
+};
+#endif
 
 } // namespace
 
@@ -266,7 +441,7 @@ MediaProbeInfo FFmpegEngine::probeMedia(const QString& filePath, QString* errorO
             QString fpsStr = s.value("avg_frame_rate").toString();
             if (fpsStr.isEmpty() || fpsStr == "0/0") fpsStr = s.value("r_frame_rate").toString();
             info.fps = parseFps(fpsStr);
-            if (info.fps <= 0.1) info.fps = 30.0;
+            if (info.fps <= 0.1 || info.fps > 240.0) info.fps = 30.0;
         } else if (type == "audio" && !info.hasAudio) {
             info.hasAudio = true;
             info.audioCodec = codec;
@@ -503,23 +678,18 @@ bool FFmpegEngine::exportSegmentWithGpuPixel(const QString& inputPath,
                                              const LogCallback& log,
                                              const std::atomic<bool>& cancel,
                                              QString* errorOut) {
-    const int w = info.width > 0 ? info.width : 1920;
-    const int h = info.height > 0 ? info.height : 1080;
+    const int w = std::max(4, (info.width > 0 ? info.width : 1920) & ~3);
+    const int h = std::max(2, (info.height > 0 ? info.height : 1080) & ~1);
     const double fps = info.fps > 0.1 ? info.fps : 30.0;
     const double dur = std::max(0.1, endSec - startSec);
-    const qint64 frameBytes = static_cast<qint64>(w) * static_cast<qint64>(h) * 4;
+    const qint64 rgbaBytes = static_cast<qint64>(w) * static_cast<qint64>(h) * 4;
+    const qint64 i420Bytes = static_cast<qint64>(w) * static_cast<qint64>(h) * 3 / 2;
+    const double totalFramesEst = std::max(1.0, dur * fps);
 
     const QString exe = ffmpegPath();
     const QString enc = resolveEncoder(encoder);
-    log(QString("[GPUPixel 导出] %1x%2 @ %3fps | 编码器: %4").arg(w).arg(h).arg(fps, 0, 'f', 2).arg(enc));
-
-    QProcess decProc;
-    QStringList decArgs = {
-        "-hide_banner", "-loglevel", "error",
-        "-ss", inv(startSec), "-t", inv(dur),
-        "-i", QFileInfo(inputPath).absoluteFilePath(),
-        "-f", "rawvideo", "-pix_fmt", "rgba", "-"
-    };
+    log(QString("[GPUPixel 导出] %1x%2 @ %3fps | GPU-I420 3级并行管线 | 编码器: %4")
+            .arg(w).arg(h).arg(fps, 0, 'f', 2).arg(enc));
 
     QTemporaryDir subTmpDir;
     QString encWorkingDir;
@@ -530,15 +700,24 @@ bool FFmpegEngine::exportSegmentWithGpuPixel(const QString& inputPath,
         QFile::copy(burnSubPath, subTmpDir.filePath(safeSub));
         encWorkingDir = subTmpDir.path();
         QString atom = (subExt == "ass" || subExt == "ssa") ? QString("ass=%1").arg(safeSub) : QString("subtitles=%1").arg(safeSub);
-        // Align rawvideo PTS (which starts at 0) to original startSec for subtitle burn
         vfSub = QString("setpts=PTS+%1/TB,%2,setpts=PTS-STARTPTS").arg(inv(startSec), atom);
     }
 
-    QProcess encProc;
-    if (!encWorkingDir.isEmpty()) encProc.setWorkingDirectory(encWorkingDir);
+    QStringList decArgs = {
+        "-hide_banner", "-loglevel", "error", "-threads", "0",
+        "-ss", inv(startSec), "-t", inv(dur),
+        "-i", QFileInfo(inputPath).absoluteFilePath()
+    };
+    if (w != info.width || h != info.height) {
+        decArgs << "-vf" << QString("scale=%1:%2:flags=fast_bilinear").arg(w).arg(h);
+    } else {
+        decArgs << "-sws_flags" << "fast_bilinear";
+    }
+    decArgs << "-f" << "rawvideo" << "-pix_fmt" << "rgba" << "-";
+
     QStringList encArgs = {
         "-hide_banner", "-loglevel", "warning", "-y",
-        "-f", "rawvideo", "-pix_fmt", "rgba",
+        "-f", "rawvideo", "-pix_fmt", "yuv420p",
         "-s", QString("%1x%2").arg(w).arg(h),
         "-r", QString::number(fps, 'f', 3),
         "-i", "-"
@@ -556,74 +735,205 @@ bool FFmpegEngine::exportSegmentWithGpuPixel(const QString& inputPath,
     if (info.hasAudio) encArgs << "-c:a" << "aac" << "-b:a" << "192k" << "-shortest";
     encArgs << "-movflags" << "+faststart" << QFileInfo(outputPath).absoluteFilePath();
 
-    decProc.start(exe, decArgs);
-    encProc.start(exe, encArgs);
-    if (!decProc.waitForStarted(5000) || !encProc.waitForStarted(5000)) {
+    // Bounded thread-safe frame queues with buffer recycling (zero per-frame heap alloc)
+    struct FrameQueue {
+        std::mutex mtx;
+        std::condition_variable cvNotEmpty;
+        std::condition_variable cvNotFull;
+        std::deque<std::vector<uint8_t>> q;
+        bool closed = false;
+        size_t maxSize = 4;
+
+        bool push(std::vector<uint8_t>&& buf, const std::atomic<bool>& cancelFlag) {
+            std::unique_lock<std::mutex> lk(mtx);
+            while (q.size() >= maxSize && !closed && !cancelFlag.load()) {
+                cvNotFull.wait_for(lk, std::chrono::milliseconds(30));
+            }
+            if (closed || cancelFlag.load()) return false;
+            q.push_back(std::move(buf));
+            cvNotEmpty.notify_one();
+            return true;
+        }
+
+        bool pop(std::vector<uint8_t>& out, const std::atomic<bool>& cancelFlag) {
+            std::unique_lock<std::mutex> lk(mtx);
+            while (q.empty() && !closed && !cancelFlag.load()) {
+                cvNotEmpty.wait_for(lk, std::chrono::milliseconds(30));
+            }
+            if (q.empty() || cancelFlag.load()) return false;
+            out = std::move(q.front());
+            q.pop_front();
+            cvNotFull.notify_one();
+            return true;
+        }
+
+        void close() {
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                closed = true;
+            }
+            cvNotEmpty.notify_all();
+            cvNotFull.notify_all();
+        }
+    };
+
+    FrameQueue decodedQ;
+    FrameQueue encodedQ;
+    std::mutex rgbaPoolMtx, i420PoolMtx;
+    std::vector<std::vector<uint8_t>> rgbaPool, i420Pool;
+
+    auto borrowRgba = [&]() -> std::vector<uint8_t> {
+        std::lock_guard<std::mutex> lk(rgbaPoolMtx);
+        if (!rgbaPool.empty()) {
+            auto b = std::move(rgbaPool.back());
+            rgbaPool.pop_back();
+            return b;
+        }
+        return std::vector<uint8_t>(static_cast<size_t>(rgbaBytes));
+    };
+    auto returnRgba = [&](std::vector<uint8_t>&& b) {
+        std::lock_guard<std::mutex> lk(rgbaPoolMtx);
+        if (rgbaPool.size() < 6) rgbaPool.push_back(std::move(b));
+    };
+    auto borrowI420 = [&]() -> std::vector<uint8_t> {
+        std::lock_guard<std::mutex> lk(i420PoolMtx);
+        if (!i420Pool.empty()) {
+            auto b = std::move(i420Pool.back());
+            i420Pool.pop_back();
+            return b;
+        }
+        return std::vector<uint8_t>(static_cast<size_t>(i420Bytes));
+    };
+    auto returnI420 = [&](std::vector<uint8_t>&& b) {
+        std::lock_guard<std::mutex> lk(i420PoolMtx);
+        if (i420Pool.size() < 6) i420Pool.push_back(std::move(b));
+    };
+
+    std::atomic<bool> pipelineErr{false};
+    std::atomic<bool> pipelineDone{false};
+    std::atomic<qint64> encodedFrames{0};
+    QString encErrText;
+    int encExitCode = 0;
+
+    auto tStart = std::chrono::steady_clock::now();
+
+    WinFastPipeProcess decProc;
+    WinFastPipeProcess encProc;
+    if (!decProc.start(exe, decArgs, {}, false, true, false, 4 * 1024 * 1024)) {
+        if (errorOut) *errorOut = "无法启动 FFmpeg 解码进程";
+        return false;
+    }
+    if (!encProc.start(exe, encArgs, encWorkingDir, true, false, true, 4 * 1024 * 1024)) {
         decProc.kill();
-        encProc.kill();
-        if (errorOut) *errorOut = "无法启动 FFmpeg GPUPixel 渲染管线进程。";
+        decProc.waitExitCode(2000);
+        if (errorOut) *errorOut = "无法启动 FFmpeg 编码进程";
         return false;
     }
 
-    std::vector<uint8_t> inBuf(static_cast<size_t>(frameBytes));
-    std::vector<uint8_t> outBuf;
-    qint64 frames = 0;
+    // Drain encoder stderr on a tiny helper thread so it never blocks the 64KB stderr pipe
+    std::thread encErrThread([&]() {
+        encErrText = encProc.drainStderrAll();
+    });
 
-    while (!cancel.load()) {
-        if (!readExactAndDrainErr(decProc, encProc, reinterpret_cast<char*>(inBuf.data()), frameBytes, log, cancel)) {
+    // Stage 1: Decoder Thread (direct 4MB Win32 pipe ReadFile, zero QProcess overhead)
+    std::thread decThread([&]() {
+        while (!cancel.load() && !pipelineErr.load()) {
+            auto buf = borrowRgba();
+            qint64 got = decProc.readStdoutExact(buf.data(), rgbaBytes);
+            if (got < rgbaBytes) {
+                returnRgba(std::move(buf));
+                break;
+            }
+            if (!decodedQ.push(std::move(buf), cancel)) break;
+        }
+        decodedQ.close();
+    });
+
+    // Stage 2: GPUPixel + GPU-side SinkRawYuv I420 Thread
+    std::thread gpuThread([&]() {
+        std::vector<uint8_t> inBuf;
+        while (!cancel.load() && !pipelineErr.load() && decodedQ.pop(inBuf, cancel)) {
+            auto outBuf = borrowI420();
+            if (!gpuEngine->processRgbaToI420Frame(inBuf.data(), w, h, gpuParams, outBuf)) {
+                pipelineErr.store(true);
+                returnRgba(std::move(inBuf));
+                break;
+            }
+            returnRgba(std::move(inBuf));
+            if (!encodedQ.push(std::move(outBuf), cancel)) break;
+        }
+        encodedQ.close();
+    });
+
+    // Stage 3: Encoder Thread (direct 4MB Win32 pipe WriteFile to HW encoder)
+    std::thread encThread([&]() {
+        auto lastLogTime = std::chrono::steady_clock::now();
+        std::vector<uint8_t> yuvBuf;
+        while (!cancel.load() && !pipelineErr.load() && encodedQ.pop(yuvBuf, cancel)) {
+            if (!encProc.writeStdinAll(yuvBuf.data(), i420Bytes)) {
+                pipelineErr.store(true);
+                returnI420(std::move(yuvBuf));
+                break;
+            }
+            returnI420(std::move(yuvBuf));
+
+            qint64 f = ++encodedFrames;
+            if (f % 5 == 0) {
+                reportProgress(std::clamp(static_cast<double>(f) / totalFramesEst, 0.0, 0.99));
+            }
+            auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastLogTime).count() >= 1000) {
+                lastLogTime = now;
+                double elapsed = std::max(0.1, std::chrono::duration<double>(now - tStart).count());
+                double speedFps = static_cast<double>(f) / elapsed;
+                double pct = std::clamp(static_cast<double>(f) / totalFramesEst, 0.0, 0.999) * 100.0;
+                log(QString("[GPUPixel] 进度 %1% | 已渲染 %2/%3 帧 | 速度 %4 fps")
+                        .arg(pct, 0, 'f', 1).arg(f).arg(static_cast<qint64>(std::llround(totalFramesEst))).arg(speedFps, 0, 'f', 1));
+            }
+        }
+        encProc.closeStdin();
+        pipelineDone.store(true);
+    });
+
+    // Cancel watcher: if user hits Stop, immediately terminate child processes to unblock ReadFile/WriteFile in <20ms
+    while (!pipelineDone.load()) {
+        if (cancel.load() || pipelineErr.load()) {
+            decProc.kill();
+            encProc.kill();
+            decodedQ.close();
+            encodedQ.close();
             break;
         }
-        if (!gpuEngine->processRgbaFrame(inBuf.data(), w, h, gpuParams, outBuf)) {
-            outBuf = inBuf;
-        }
-        qint64 written = 0;
-        while (written < frameBytes && !cancel.load()) {
-            // Drain encProc stderr while writing to avoid blocking on full stderr pipe
-            QByteArray ee = encProc.readAllStandardError();
-            if (!ee.isEmpty()) {
-                QString s = QString::fromUtf8(ee).trimmed();
-                if (!s.isEmpty()) log(s);
-            }
-            qint64 n = encProc.write(reinterpret_cast<const char*>(outBuf.data()) + written, frameBytes - written);
-            if (n < 0) break;
-            written += n;
-            if (!encProc.waitForBytesWritten(5000)) break;
-        }
-        ++frames;
-        const double totalFrames = std::max(1.0, dur * fps);
-        if (frames % 5 == 0) {
-            reportProgress(std::clamp(static_cast<double>(frames) / totalFrames, 0.0, 0.99));
-        }
-        if (frames % 60 == 0) {
-            log(QString("[GPUPixel] 已渲染 %1 帧...").arg(frames));
-        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 
-    encProc.closeWriteChannel();
-    if (cancel.load()) {
+    decThread.join();
+    gpuThread.join();
+    encThread.join();
+
+    if (cancel.load() || pipelineErr.load()) {
         decProc.kill();
         encProc.kill();
-        decProc.waitForFinished(2000);
-        encProc.waitForFinished(2000);
+    }
+    decProc.waitExitCode(3000);
+    encExitCode = encProc.waitExitCode(cancel.load() ? 3000 : INFINITE);
+    encErrThread.join();
+    if (!encErrText.isEmpty()) log(encErrText);
+    decProc.closeAll();
+    encProc.closeAll();
+
+    if (cancel.load()) {
         if (errorOut) *errorOut = "任务已中止。";
         return false;
     }
-
-    while (encProc.state() != QProcess::NotRunning) {
-        QByteArray ee = encProc.readAllStandardError();
-        if (!ee.isEmpty()) log(QString::fromUtf8(ee).trimmed());
-        encProc.waitForFinished(100);
-    }
-    decProc.waitForFinished(3000);
-
-    QString encErr = QString::fromUtf8(encProc.readAllStandardError()).trimmed();
-    if (!encErr.isEmpty()) log(encErr);
-
-    if (encProc.exitCode() != 0) {
-        if (errorOut) *errorOut = QString("GPUPixel 导出编码失败 (退出码 %1): %2").arg(encProc.exitCode()).arg(encErr);
+    if (pipelineErr.load() || encExitCode != 0) {
+        if (errorOut) *errorOut = QString("GPUPixel 导出编码失败 (退出码 %1): %2").arg(encExitCode).arg(encErrText);
         return false;
     }
-    log(QString("[完成] GPUPixel 渲染导出完成（共 %1 帧）: %2").arg(frames).arg(outputPath));
+
+    double totalSec = std::max(0.1, std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count());
+    log(QString("[完成] GPUPixel 渲染导出完成（共 %1 帧，平均 %2 fps）: %3")
+            .arg(encodedFrames.load()).arg(encodedFrames.load() / totalSec, 0, 'f', 1).arg(outputPath));
     return true;
 }
 

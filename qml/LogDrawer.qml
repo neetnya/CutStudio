@@ -63,7 +63,7 @@ Rectangle {
             }
             Text {
                 visible: app.busy && app.progress >= 0
-                text: Math.round(app.progress * 100) + "%"
+                text: (app.progress * 100 < 10 ? (app.progress * 100).toFixed(1) : Math.round(app.progress * 100)) + "%"
                 color: "#93C5FD"; font.family: "Consolas"; font.pixelSize: 11
             }
 

@@ -152,6 +152,7 @@ ApplicationWindow {
     Shortcut { enabled: root.shortcutsActive; sequence: "I"; onActivated: app.setCurrentSegmentIn() }
     Shortcut { enabled: root.shortcutsActive; sequence: "O"; onActivated: app.setCurrentSegmentOut() }
     Shortcut { enabled: root.shortcutsActive; sequence: "N"; onActivated: app.addSegmentAtPlayhead() }
+    Shortcut { enabled: root.shortcutsActive; sequence: "M"; onActivated: mpvVideo.toggleMute() }
     Shortcut { enabled: root.shortcutsActive; sequence: "Delete"; onActivated: app.deleteSelectedSegment() }
 
     DropArea {

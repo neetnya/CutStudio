@@ -30,6 +30,8 @@ class MpvVideoItem : public QQuickFramebufferObject {
     Q_PROPERTY(bool paused READ isPaused NOTIFY pausedChanged)
     Q_PROPERTY(double currentTime READ currentTime NOTIFY playbackStateChanged)
     Q_PROPERTY(double duration READ duration NOTIFY playbackStateChanged)
+    Q_PROPERTY(double volume READ volume WRITE setVolume NOTIFY volumeChanged)
+    Q_PROPERTY(bool muted READ muted WRITE setMuted NOTIFY volumeChanged)
     Q_PROPERTY(bool compareSplitEnabled READ compareSplitEnabled WRITE setCompareSplitEnabled NOTIFY compareSplitChanged)
     Q_PROPERTY(double compareSplitPos READ compareSplitPos WRITE setCompareSplitPos NOTIFY compareSplitChanged)
 
@@ -43,6 +45,8 @@ public:
     bool isPaused() const { return paused_.load(); }
     double currentTime() const { return currentTime_.load(); }
     double duration() const { return duration_.load(); }
+    double volume() const { return volume_.load(); }
+    bool muted() const { return muted_.load(); }
 
     bool compareSplitEnabled() const { return compareSplitEnabled_.load(); }
     void setCompareSplitEnabled(bool v);
@@ -64,11 +68,14 @@ public:
     Q_INVOKABLE void frameStep();
     Q_INVOKABLE void frameBackStep();
     Q_INVOKABLE void setVolume(double volume);
+    Q_INVOKABLE void setMuted(bool muted);
+    Q_INVOKABLE void toggleMute();
 
 signals:
     void mpvAvailableChanged();
     void pausedChanged();
     void playbackStateChanged();
+    void volumeChanged();
     void compareSplitChanged();
     void logMessage(const QString& msg);
     void onUpdateRequested();
@@ -87,6 +94,8 @@ private:
     std::atomic<double> currentTime_{0.0};
     std::atomic<double> duration_{0.0};
     std::atomic<bool> paused_{true};
+    std::atomic<double> volume_{100.0};
+    std::atomic<bool> muted_{false};
     std::atomic<bool> uiNotifyPending_{false};
     std::atomic<int64_t> ignoreTimePosUntilMs_{0};
 

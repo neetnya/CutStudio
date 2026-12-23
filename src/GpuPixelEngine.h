@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -8,6 +9,7 @@
 namespace gpupixel {
 class SourceRawData;
 class SinkRawData;
+class SinkRawYuv;
 class BeautyFaceFilter;
 class BrightnessFilter;
 class ContrastFilter;
@@ -18,23 +20,29 @@ class WhiteBalanceFilter;
 
 struct GpuPixelParams {
     bool enabled = false;
-    float smoothing = 0.0f;    // 0.0 .. 1.0 (BeautyFaceFilter::SetBlurAlpha)
-    float whitening = 0.0f;    // 0.0 .. 0.5 (BeautyFaceFilter::SetWhite)
-    float sharpen = 0.0f;      // 0.0 .. 1.0 (BeautyFaceFilter::SetSharpen)
-    float brightness = 0.0f;   // -0.5 .. 0.5
-    float contrast = 1.0f;     // 0.5 .. 2.0
-    float saturation = 1.0f;   // 0.0 .. 2.0
-    float exposure = 0.0f;     // -2.0 .. 2.0
-    float temperature = 5000.0f; // 2500 .. 8500
-    float tint = 0.0f;         // -100 .. 100
+    float smoothing = 0.0f;
+    float whitening = 0.0f;
+    float sharpen = 0.0f;
+    float brightness = 0.0f;
+    float contrast = 1.0f;
+    float saturation = 1.0f;
+    float exposure = 0.0f;
+    float temperature = 5000.0f;
+    float tint = 0.0f;
 
-    bool hasActiveEffect() const {
-        if (!enabled) return false;
-        return smoothing > 0.001f || whitening > 0.001f || sharpen > 0.001f ||
-               std::abs(brightness) > 0.001f || std::abs(contrast - 1.0f) > 0.001f ||
-               std::abs(saturation - 1.0f) > 0.001f || std::abs(exposure) > 0.001f ||
-               std::abs(temperature - 5000.0f) > 5.0f || std::abs(tint) > 0.5f;
+    uint32_t activeFilterMask() const {
+        if (!enabled) return 0;
+        uint32_t m = 0;
+        if (smoothing > 0.001f || whitening > 0.001f || sharpen > 0.001f) m |= (1u << 0);
+        if (std::abs(brightness) > 0.001f) m |= (1u << 1);
+        if (std::abs(contrast - 1.0f) > 0.001f) m |= (1u << 2);
+        if (std::abs(saturation - 1.0f) > 0.001f) m |= (1u << 3);
+        if (std::abs(exposure) > 0.001f) m |= (1u << 4);
+        if (std::abs(temperature - 5000.0f) > 5.0f || std::abs(tint) > 0.5f) m |= (1u << 5);
+        return m;
     }
+
+    bool hasActiveEffect() const { return activeFilterMask() != 0; }
 
     bool operator==(const GpuPixelParams& o) const {
         return enabled == o.enabled &&
@@ -51,9 +59,6 @@ struct GpuPixelParams {
     bool operator!=(const GpuPixelParams& o) const { return !(*this == o); }
 };
 
-/// Thread-safe wrapper around GPUPixel's self-contained OpenGL pipeline.
-/// GPUPixel internally creates its own hidden GLFW OpenGL context on its DispatchQueue,
-/// so it never collides with Qt Quick's or libmpv's OpenGL context.
 class GpuPixelEngine {
 public:
     GpuPixelEngine();
@@ -62,10 +67,17 @@ public:
     bool ensureInitialized();
     bool processRgbaFrame(const uint8_t* inputRgba, int width, int height,
                           const GpuPixelParams& params, std::vector<uint8_t>& outRgba);
+    bool processRgbaToI420Frame(const uint8_t* inputRgba, int width, int height,
+                                const GpuPixelParams& params, std::vector<uint8_t>& outI420);
 
 private:
+    void rebuildChainIfNeeded(uint32_t mask, bool useYuvSink);
+    void applyUniforms(const GpuPixelParams& params, uint32_t mask);
+
     std::mutex mutex_;
     bool initialized_ = false;
+    uint32_t currentMask_ = 0xFFFFFFFFu;
+    bool currentUseYuv_ = false;
 
     std::shared_ptr<gpupixel::SourceRawData> source_;
     std::shared_ptr<gpupixel::BeautyFaceFilter> beauty_;
@@ -74,5 +86,6 @@ private:
     std::shared_ptr<gpupixel::SaturationFilter> saturation_;
     std::shared_ptr<gpupixel::ExposureFilter> exposure_;
     std::shared_ptr<gpupixel::WhiteBalanceFilter> whiteBalance_;
-    std::shared_ptr<gpupixel::SinkRawData> sink_;
+    std::shared_ptr<gpupixel::SinkRawData> sinkRgba_;
+    std::shared_ptr<gpupixel::SinkRawYuv> sinkYuv_;
 };
