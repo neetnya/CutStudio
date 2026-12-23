@@ -5,6 +5,7 @@ Switch {
     id: control
     implicitWidth: 38
     implicitHeight: 20
+    focusPolicy: Qt.NoFocus
 
     indicator: Rectangle {
         implicitWidth: 38

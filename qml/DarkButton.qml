@@ -10,6 +10,7 @@ Button {
 
     implicitHeight: 30
     hoverEnabled: true
+    focusPolicy: Qt.NoFocus
 
     readonly property color bgNormal: {
         if (!enabled) return "#161922"

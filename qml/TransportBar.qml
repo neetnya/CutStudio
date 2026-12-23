@@ -10,6 +10,7 @@ Item {
     property double timelineZoom: 1.0
     signal zoomChangedBySlider(double z)
     signal exportClicked()
+    signal fullscreenClicked()
 
     // Left: Cut In / Cut Out / Add Segment
     Row {
@@ -62,6 +63,7 @@ Item {
                 implicitHeight: 30
                 implicitWidth: 38
                 hoverEnabled: true
+                focusPolicy: Qt.NoFocus
                 ToolTip.visible: hovered && tipText !== ""
                 ToolTip.text: tipText
                 background: Rectangle {
@@ -86,7 +88,7 @@ Item {
             Rectangle { width: 1; height: 16; anchors.verticalCenter: parent.verticalCenter; color: "#262D40" }
             SegBtn {
                 text: "‹"
-                tipText: "上一帧 (←)，Shift+← 后退 5s"
+                tipText: "上一帧 (,)，← 后退 5s"
                 onClicked: if (videoItem) videoItem.frameBackStep()
             }
             Rectangle { width: 1; height: 16; anchors.verticalCenter: parent.verticalCenter; color: "#262D40" }
@@ -99,7 +101,7 @@ Item {
             Rectangle { width: 1; height: 16; anchors.verticalCenter: parent.verticalCenter; color: "#262D40" }
             SegBtn {
                 text: "›"
-                tipText: "下一帧 (→)，Shift+→ 前进 5s"
+                tipText: "下一帧 (.)，→ 前进 5s"
                 onClicked: if (videoItem) videoItem.frameStep()
             }
             Rectangle { width: 1; height: 16; anchors.verticalCenter: parent.verticalCenter; color: "#262D40" }
@@ -149,6 +151,16 @@ Item {
                 font.pixelSize: 12
                 font.bold: true
             }
+        }
+
+        DarkButton {
+            anchors.verticalCenter: parent.verticalCenter
+            text: "全屏"
+            implicitHeight: 32
+            hPad: 10
+            ToolTip.visible: hovered
+            ToolTip.text: "全屏预览 (Enter / 双击画面)"
+            onClicked: root.fullscreenClicked()
         }
 
         DarkButton {

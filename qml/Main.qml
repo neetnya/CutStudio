@@ -25,6 +25,59 @@ ApplicationWindow {
     property bool showRightDrawer: true
     property bool showSettingsBar: false
     property string lastSubtitlePath: ""
+    readonly property bool isFullscreen: visibility === Window.FullScreen
+    property int preFullscreenVisibility: Window.Windowed
+    property bool fullscreenHudVisible: false
+    property string osdText: ""
+    readonly property double effectiveDuration: app.duration > 0 ? app.duration : mpvVideo.duration
+
+    function setFullscreen(fs) {
+        if (fs) {
+            if (visibility !== Window.FullScreen) {
+                preFullscreenVisibility = (visibility === Window.Maximized) ? Window.Maximized : Window.Windowed
+                showFullScreen()
+                revealFullscreenHud()
+            }
+        } else {
+            if (visibility === Window.FullScreen) {
+                fullscreenHudVisible = false
+                fullscreenHudTimer.stop()
+                if (preFullscreenVisibility === Window.Maximized) showMaximized()
+                else showNormal()
+            }
+        }
+    }
+
+    function toggleFullscreen() {
+        setFullscreen(!isFullscreen)
+    }
+
+    function revealFullscreenHud() {
+        if (!isFullscreen) return
+        fullscreenHudVisible = true
+        fullscreenHudTimer.restart()
+    }
+
+    function showOsd(msg) {
+        if (app.currentVideoPath === "") return
+        osdText = msg
+        osdTimer.restart()
+    }
+
+    Timer {
+        id: fullscreenHudTimer
+        interval: 2400
+        onTriggered: {
+            if (!fsHudHover.hovered && !fsProgressSlider.pressed)
+                root.fullscreenHudVisible = false
+        }
+    }
+
+    Timer {
+        id: osdTimer
+        interval: 700
+        onTriggered: root.osdText = ""
+    }
 
     Connections {
         target: app
@@ -44,12 +97,56 @@ ApplicationWindow {
         !(activeFocusItem && (activeFocusItem instanceof TextInput || activeFocusItem instanceof TextEdit)) &&
         !exportDialog.opened && !tracksSubDialog.opened && !batchToolsDialog.opened
 
-    // LosslessCut-style keyboard shortcuts (automatically disabled while typing or in modals)
-    Shortcut { enabled: root.shortcutsActive; sequence: "Space"; onActivated: mpvVideo.togglePause() }
-    Shortcut { enabled: root.shortcutsActive; sequence: "Left"; onActivated: mpvVideo.frameBackStep() }
-    Shortcut { enabled: root.shortcutsActive; sequence: "Right"; onActivated: mpvVideo.frameStep() }
-    Shortcut { enabled: root.shortcutsActive; sequence: "Shift+Left"; onActivated: mpvVideo.seekRelative(-5.0) }
-    Shortcut { enabled: root.shortcutsActive; sequence: "Shift+Right"; onActivated: mpvVideo.seekRelative(5.0) }
+    // Player & editing keyboard shortcuts (automatically disabled while typing or in modals)
+    Shortcut {
+        enabled: root.shortcutsActive
+        sequence: "Space"
+        onActivated: {
+            if (app.currentVideoPath === "") return
+            mpvVideo.togglePause()
+            if (root.isFullscreen) root.showOsd(mpvVideo.paused ? "❚❚ 暂停" : "▶ 播放")
+        }
+    }
+    Shortcut {
+        enabled: root.shortcutsActive
+        sequence: "Left"
+        onActivated: {
+            if (app.currentVideoPath === "") return
+            mpvVideo.seekRelative(-5.0)
+            root.showOsd("« 5s")
+        }
+    }
+    Shortcut {
+        enabled: root.shortcutsActive
+        sequence: "Right"
+        onActivated: {
+            if (app.currentVideoPath === "") return
+            mpvVideo.seekRelative(5.0)
+            root.showOsd("5s »")
+        }
+    }
+    Shortcut {
+        enabled: root.shortcutsActive
+        sequence: "Shift+Left"
+        onActivated: {
+            if (app.currentVideoPath === "") return
+            mpvVideo.seekRelative(-30.0)
+            root.showOsd("« 30s")
+        }
+    }
+    Shortcut {
+        enabled: root.shortcutsActive
+        sequence: "Shift+Right"
+        onActivated: {
+            if (app.currentVideoPath === "") return
+            mpvVideo.seekRelative(30.0)
+            root.showOsd("30s »")
+        }
+    }
+    Shortcut { enabled: root.shortcutsActive; sequence: ","; onActivated: mpvVideo.frameBackStep() }
+    Shortcut { enabled: root.shortcutsActive; sequence: "."; onActivated: mpvVideo.frameStep() }
+    Shortcut { enabled: root.shortcutsActive; sequences: ["Return", "Enter"]; onActivated: root.toggleFullscreen() }
+    Shortcut { enabled: root.isFullscreen && root.shortcutsActive; sequence: "Escape"; onActivated: root.setFullscreen(false) }
     Shortcut { enabled: root.shortcutsActive; sequence: "["; onActivated: app.jumpKeyframe(-1) }
     Shortcut { enabled: root.shortcutsActive; sequence: "]"; onActivated: app.jumpKeyframe(1) }
     Shortcut { enabled: root.shortcutsActive; sequence: "I"; onActivated: app.setCurrentSegmentIn() }
@@ -70,6 +167,7 @@ ApplicationWindow {
 
         // 1. Sleek Top Header Bar (edge-to-edge hairline style)
         Rectangle {
+            visible: !root.isFullscreen
             Layout.fillWidth: true
             height: 44
             color: "#11141D"
@@ -188,7 +286,7 @@ ApplicationWindow {
 
         // Collapsible Settings Strip
         Rectangle {
-            visible: root.showSettingsBar
+            visible: !root.isFullscreen && root.showSettingsBar
             Layout.fillWidth: true
             height: 44
             color: "#141824"
@@ -235,7 +333,7 @@ ApplicationWindow {
             spacing: 0
 
             LeftDrawerPanel {
-                visible: root.showLeftDrawer
+                visible: !root.isFullscreen && root.showLeftDrawer
                 activeTab: root.leftDrawerTab
                 videoItem: mpvVideo
                 Layout.preferredWidth: 310
@@ -253,6 +351,21 @@ ApplicationWindow {
                     id: mpvVideo
                     anchors.fill: parent
                     Component.onCompleted: app.attachVideoItem(mpvVideo)
+                }
+
+                // Stage interaction: focus reset, double-click fullscreen, fullscreen HUD wake
+                MouseArea {
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: (root.isFullscreen && !root.fullscreenHudVisible) ? Qt.BlankCursor : Qt.ArrowCursor
+                    onPressed: root.contentItem.forceActiveFocus()
+                    onPositionChanged: {
+                        if (root.isFullscreen) root.revealFullscreenHud()
+                    }
+                    onDoubleClicked: {
+                        if (app.currentVideoPath !== "" && !(app.gpuEnabled && mpvVideo.compareSplitEnabled))
+                            root.toggleFullscreen()
+                    }
                 }
 
                 // Interactive Split-Compare Drag Area
@@ -311,14 +424,161 @@ ApplicationWindow {
                     }
                     Text {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: "Space 播放  ·  ←/→ 逐帧  ·  [/] 关键帧  ·  I/O 设起终点  ·  N 新增分段  ·  滚轮缩放时间轴"
+                        text: "Space 播放/暂停  ·  ←/→ 快退/快进 5s  ·  Enter 全屏  ·  ,/. 逐帧  ·  [/] 关键帧  ·  I/O 设起终点  ·  N 新增分段"
                         color: "#475569"; font.family: "Microsoft YaHei UI"; font.pixelSize: 12
+                    }
+                }
+
+                // Subtle Seek / Playback OSD Pill
+                Rectangle {
+                    visible: root.osdText !== ""
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.top: parent.top
+                    anchors.topMargin: 22
+                    z: 20
+                    radius: 8
+                    color: "#C80D111A"
+                    border.color: "#334155"
+                    border.width: 1
+                    implicitWidth: osdLabel.implicitWidth + 28
+                    implicitHeight: 34
+
+                    Text {
+                        id: osdLabel
+                        anchors.centerIn: parent
+                        text: root.osdText
+                        color: "#F8FAFC"
+                        font.family: "Microsoft YaHei UI"
+                        font.pixelSize: 14
+                        font.bold: true
+                    }
+                }
+
+                // Fullscreen Floating Auto-Hide Control HUD
+                Rectangle {
+                    id: fsHud
+                    visible: root.isFullscreen
+                    opacity: root.fullscreenHudVisible ? 1.0 : 0.0
+                    enabled: opacity > 0.01
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    anchors.margins: 20
+                    z: 30
+                    radius: 10
+                    color: "#D811141D"
+                    border.color: "#283044"
+                    border.width: 1
+                    implicitHeight: fsHudCol.implicitHeight + 18
+
+                    Behavior on opacity { NumberAnimation { duration: 160 } }
+
+                    HoverHandler {
+                        id: fsHudHover
+                        onHoveredChanged: {
+                            if (hovered) fullscreenHudTimer.stop()
+                            else if (root.isFullscreen) fullscreenHudTimer.restart()
+                        }
+                    }
+
+                    ColumnLayout {
+                        id: fsHudCol
+                        anchors.fill: parent
+                        anchors.leftMargin: 16
+                        anchors.rightMargin: 16
+                        anchors.topMargin: 8
+                        anchors.bottomMargin: 10
+                        spacing: 6
+
+                        DarkSlider {
+                            id: fsProgressSlider
+                            Layout.fillWidth: true
+                            from: 0
+                            to: Math.max(0.001, root.effectiveDuration)
+                            property double lastScrubMs: 0
+                            Binding {
+                                target: fsProgressSlider
+                                property: "value"
+                                value: Math.min(fsProgressSlider.to, Math.max(0, mpvVideo.currentTime))
+                                when: !fsProgressSlider.pressed
+                                restoreMode: Binding.RestoreNone
+                            }
+                            onMoved: {
+                                var now = Date.now()
+                                if (now - lastScrubMs >= 75) {
+                                    lastScrubMs = now
+                                    mpvVideo.seekFast(value)
+                                }
+                            }
+                            onPressedChanged: {
+                                if (!pressed) {
+                                    mpvVideo.seekAbsolute(value)
+                                    if (root.isFullscreen) fullscreenHudTimer.restart()
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            DarkButton {
+                                text: "« 5s"
+                                implicitHeight: 30
+                                hPad: 10
+                                onClicked: {
+                                    mpvVideo.seekRelative(-5.0)
+                                    root.showOsd("« 5s")
+                                }
+                            }
+                            DarkButton {
+                                text: mpvVideo.paused ? "▶ 播放" : "❚❚ 暂停"
+                                variant: "primary"
+                                implicitHeight: 30
+                                hPad: 14
+                                onClicked: mpvVideo.togglePause()
+                            }
+                            DarkButton {
+                                text: "5s »"
+                                implicitHeight: 30
+                                hPad: 10
+                                onClicked: {
+                                    mpvVideo.seekRelative(5.0)
+                                    root.showOsd("5s »")
+                                }
+                            }
+
+                            Text {
+                                text: app.formatTime(mpvVideo.currentTime) + " / " + app.formatTime(root.effectiveDuration)
+                                color: "#93C5FD"
+                                font.family: "Consolas"
+                                font.pixelSize: 12
+                                font.bold: true
+                                leftPadding: 6
+                            }
+
+                            Item { Layout.fillWidth: true }
+
+                            Text {
+                                text: "Space 播放/暂停 · ←/→ 快退/快进 5s · Enter / Esc 退出全屏"
+                                color: "#7C879C"
+                                font.family: "Microsoft YaHei UI"
+                                font.pixelSize: 11
+                            }
+
+                            DarkButton {
+                                text: "退出全屏"
+                                implicitHeight: 30
+                                hPad: 12
+                                onClicked: root.setFullscreen(false)
+                            }
+                        }
                     }
                 }
             }
 
             RightSegmentPanel {
-                visible: root.showRightDrawer
+                visible: !root.isFullscreen && root.showRightDrawer
                 videoItem: mpvVideo
                 Layout.preferredWidth: 280
                 Layout.fillHeight: true
@@ -327,6 +587,7 @@ ApplicationWindow {
 
         // 3. Bottom LosslessCut-style Timeline + Centered Transport Deck
         Rectangle {
+            visible: !root.isFullscreen
             Layout.fillWidth: true
             implicitHeight: bottomDeck.implicitHeight + 16
             color: "#11141D"
@@ -343,7 +604,7 @@ ApplicationWindow {
                 TimelineBar {
                     id: timeline
                     Layout.fillWidth: true
-                    duration: app.duration > 0 ? app.duration : mpvVideo.duration
+                    duration: root.effectiveDuration
                     currentTime: mpvVideo.currentTime
                     keyframes: app.keyframes
                     onScrubRequested: (sec) => mpvVideo.seekFast(sec)
@@ -355,6 +616,7 @@ ApplicationWindow {
                     videoItem: mpvVideo
                     timelineZoom: timeline.zoom
                     onZoomChangedBySlider: (z) => timeline.zoom = z
+                    onFullscreenClicked: root.toggleFullscreen()
                     onExportClicked: exportDialog.open()
                 }
             }
@@ -362,6 +624,7 @@ ApplicationWindow {
 
         // 4. Slim Bottom Status & Collapsible Log Drawer
         LogDrawer {
+            visible: !root.isFullscreen
             Layout.fillWidth: true
         }
     }

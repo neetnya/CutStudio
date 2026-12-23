@@ -7,6 +7,7 @@ CheckBox {
     property int fontSize: 12
     spacing: 7
     implicitHeight: 22
+    focusPolicy: Qt.NoFocus
 
     indicator: Rectangle {
         implicitWidth: 15

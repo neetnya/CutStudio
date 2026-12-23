@@ -5,6 +5,7 @@ Slider {
     id: control
     property color accentColor: "#3B82F6"
     implicitHeight: 20
+    focusPolicy: Qt.NoFocus
 
     background: Rectangle {
         x: control.leftPadding
